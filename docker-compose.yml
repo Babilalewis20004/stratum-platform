@@ -21,6 +21,9 @@ services:
       DB_URL: jdbc:postgresql://postgres:5432/ledger
       DB_USER: ledger
       DB_PASSWORD: ledger
+      # Development values only; set real secrets via an .env file or your secret store.
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-0123456789abcdef}
+      DEMO_BANK_WEBHOOK_SECRET: ${DEMO_BANK_WEBHOOK_SECRET:-dev-webhook-secret}
     ports:
       - "8080:8080"
     depends_on:

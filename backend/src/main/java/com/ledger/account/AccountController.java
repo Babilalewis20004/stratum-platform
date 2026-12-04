@@ -1,5 +1,7 @@
 package com.ledger.account;
 
+import com.ledger.common.Cursor;
+import com.ledger.common.Page;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -14,6 +16,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
@@ -21,9 +24,26 @@ import org.springframework.web.bind.annotation.RestController;
 public class AccountController {
 
     private final AccountService service;
+    private final AccountQueries queries;
 
-    public AccountController(AccountService service) {
+    public AccountController(AccountService service, AccountQueries queries) {
         this.service = service;
+        this.queries = queries;
+    }
+
+    /** All accounts, newest first. Pass the returned {@code nextCursor} to fetch the next page. */
+    @GetMapping
+    public Page<AccountQueries.AccountSummary> list(@RequestParam(required = false) Integer limit,
+                                                    @RequestParam(required = false) String cursor) {
+        return queries.list(Cursor.decode(cursor), Page.clampLimit(limit));
+    }
+
+    /** The account's ledger entries (its audit trail), newest first. */
+    @GetMapping("/{id}/entries")
+    public Page<AccountQueries.StatementLine> entries(@PathVariable UUID id,
+                                                      @RequestParam(required = false) Integer limit,
+                                                      @RequestParam(required = false) String cursor) {
+        return queries.entries(id, Cursor.decode(cursor), Page.clampLimit(limit));
     }
 
     public record CreateAccountRequest(

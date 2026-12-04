@@ -7,6 +7,7 @@ import com.ledger.account.Direction;
 import com.ledger.common.LedgerExceptions.ConflictException;
 import com.ledger.common.LedgerExceptions.LedgerRuleException;
 import com.ledger.common.LedgerExceptions.NotFoundException;
+import com.ledger.outbox.OutboxWriter;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -27,13 +28,23 @@ public class JournalService {
     private final JournalTransactionRepository transactions;
     private final LedgerEntryRepository entries;
     private final BalanceUpdater balanceUpdater;
+    private final OutboxWriter outbox;
 
     public JournalService(AccountRepository accounts, JournalTransactionRepository transactions,
-                          LedgerEntryRepository entries, BalanceUpdater balanceUpdater) {
+                          LedgerEntryRepository entries, BalanceUpdater balanceUpdater, OutboxWriter outbox) {
         this.accounts = accounts;
         this.transactions = transactions;
         this.entries = entries;
         this.balanceUpdater = balanceUpdater;
+        this.outbox = outbox;
+    }
+
+    public static final String AGGREGATE = "JournalTransaction";
+    public static final String EVENT_POSTED = "journal.transaction.posted";
+    public static final String EVENT_REVERSED = "journal.transaction.reversed";
+
+    /** Payload of {@link #EVENT_REVERSED}. */
+    public record TransactionReversedEvent(UUID transactionId, UUID reversalTransactionId) {
     }
 
     public record PostedTransaction(JournalTransaction transaction, List<LedgerEntry> entries) {
@@ -79,6 +90,8 @@ public class JournalService {
         PostedTransaction reversal = postInternal(new Posting(ref, desc, original.getCurrency(), mirrored),
                 original.getId());
         original.markReversed();
+        outbox.append(AGGREGATE, original.getId(), EVENT_REVERSED,
+                new TransactionReversedEvent(original.getId(), reversal.transaction().getId()));
         return reversal;
     }
 
@@ -120,7 +133,9 @@ public class JournalService {
         }
         // Flush inside the transaction so constraint errors surface here, not at an arbitrary later point.
         entries.flush();
-        return new PostedTransaction(tx, saved);
+        PostedTransaction posted = new PostedTransaction(tx, saved);
+        outbox.append(AGGREGATE, tx.getId(), EVENT_POSTED, TransactionResponse.from(posted));
+        return posted;
     }
 
     @Transactional(readOnly = true)

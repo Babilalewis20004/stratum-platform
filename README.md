@@ -11,8 +11,24 @@ docker compose up -d --build          # Postgres + API on :8080
 curl localhost:8080/actuator/health
 ```
 
-Interim dev users (HTTP Basic): `operator/operator` (read + write), `auditor/auditor` (read-only).
 Swagger UI: http://localhost:8080/swagger-ui.html · Spec: [`backend/openapi.json`](backend/openapi.json)
+
+## Users, roles and authentication
+
+Users live in the `app_users` table. In development, one user per role is created at startup (`ledger.security.bootstrap-users=true`). Turn that off anywhere real.
+
+| User / password (dev) | Role | Can |
+|---|---|---|
+| `operator` / `operator` | OPERATOR | Create accounts, post transfers and reversals |
+| `reconciler` / `reconciler` | RECONCILER | Import settlements, run matching, resolve discrepancies |
+| `auditor` / `auditor` | AUDITOR | Read everything, change nothing |
+
+Every role can read. The person who moves money is not the person who signs off reconciliation (separation of duties). Two ways to authenticate:
+
+- **HTTP Basic**, for scripts and curl: `curl -u operator:operator …`
+- **Bearer JWT** (HS256, 1 hour), for the portal: `POST /api/v1/auth/token` with Basic credentials returns `{accessToken, expiresIn, roles}`. Then send `Authorization: Bearer <token>`.
+
+Set `JWT_SECRET` (at least 32 bytes) outside development.
 
 ```bash
 # create accounts, then deposit 100.00 GBP into Alice's customer account
@@ -40,6 +56,40 @@ Money-moving POSTs (`/transfers`, `/transactions/{id}/reversals`) require an `Id
 | Header missing | `400` |
 
 **How it works:** the key row is claimed with `INSERT … ON CONFLICT DO NOTHING` in the **same database transaction** as the ledger posting. The key and its effect commit or roll back together. Postgres makes a concurrent duplicate wait on the unique index, so no "in-progress" state or lock timeout is needed. Keys expire after 24h (`ledger.idempotency.ttl`).
+
+## Reconciliation
+
+Settlements are what the bank says happened. They are matched against journal transactions, which are what the ledger says happened.
+
+**Getting settlements in** (both paths are idempotent on `(source, external_reference)`):
+
+- **CSV upload:** `POST /api/v1/settlements/imports?source=DEMO_BANK` (multipart `file`), as RECONCILER. Header:
+  `external_reference,ledger_reference,currency,amount_minor_units,settlement_date` (`ledger_reference` is optional). Bad rows are rejected one by one with a reason, and good rows still import. Re-uploading a file only counts duplicates.
+- **Signed webhook:** `POST /api/v1/webhooks/settlements/{source}` with
+  `X-Webhook-Timestamp: <epoch seconds>` and `X-Webhook-Signature: sha256=<hex HMAC-SHA256(secret, timestamp + "." + body)>`.
+  The signature is checked against the raw body before parsing, in constant time. Timestamps older than 5 minutes are refused (replay protection). A re-delivery returns `200 duplicate`; the same reference with different details returns `409`.
+
+**Matching** runs after every import, and on demand via `POST /api/v1/reconciliation/runs`:
+
+1. **Reference pass:** the bank echoed our `reference_code`. An exact currency and amount match is MATCHED. Otherwise the settlement becomes a DISCREPANCY: `AMOUNT_MISMATCH`, `CURRENCY_MISMATCH`, `TRANSACTION_REVERSED`, `ALREADY_MATCHED` or `AMBIGUOUS`, linked to the candidate transaction.
+2. **Amount + date pass:** exactly one unmatched, POSTED, non-reversal transaction with the same amount within ±2 days is MATCHED. Several is `AMBIGUOUS`. None leaves the settlement UNMATCHED, and a later run retries it, because the ledger posting may not exist yet.
+
+**Resolving the queue** (`GET /api/v1/settlements?status=DISCREPANCY&status=UNMATCHED`):
+
+- `POST /settlements/{id}/match {transactionId, expectedVersion, note}`: currency must agree, and an amount difference needs a note (e.g. a bank fee).
+- `POST /settlements/{id}/write-off {expectedVersion, note}`: closes an item that will never match.
+- `expectedVersion` gives optimistic locking. If anyone changed the item since you loaded it, you get `409` rather than silently overwriting their decision.
+- `GET /settlements/{id}/events` is the append-only audit trail (who did what, when).
+
+**Concurrency:** all writers of `matched_transaction_id` (the engine and manual matches) take one Postgres advisory lock, so two matchers can never claim the same transaction. `UNIQUE (matched_transaction_id)` is the backstop. A test fires 8 concurrent manual matches at one transaction: exactly one wins.
+
+## Ledger history and pagination
+
+`GET /api/v1/accounts` and `GET /api/v1/accounts/{id}/entries` (the audit trail, with each entry's signed effect on the balance) are newest first. Settlements are oldest first, because they form a work queue. All use **keyset pagination**: pass `nextCursor` back as `?cursor=`. Each page is `WHERE (created_at, id) < cursor ORDER BY … LIMIT n+1` on a composite index, so page 10 000 costs the same as page 1, and rows inserted while you page don't cause gaps or duplicates.
+
+## Events (transactional outbox)
+
+State changes append an event to `outbox_events` **in the same database transaction**: `journal.transaction.posted`, `journal.transaction.reversed`, `settlement.matched`, `settlement.discrepancy_flagged` and `settlement.written_off`. A relay polls with `FOR UPDATE SKIP LOCKED` and hands events to an `OutboxPublisher`, a logger for now. A message broker replaces it in the workflow-engine project. Delivery is at-least-once; consumers de-duplicate on `event_id`.
 
 ## Tests
 
@@ -77,5 +127,5 @@ cd backend && ./gradlew build     # needs Docker running (Testcontainers)
 
 - [x] **Week 1:** schema, invariants in the database, core posting engine, CI, OpenAPI
 - [x] **Week 2:** `Idempotency-Key` handling, concurrency tests (50 threads, A↔B deadlock test), reversals
-- [ ] **Week 3:** CSV / webhook settlement import, matching engine, discrepancy API, roles, keyset pagination, outbox events
+- [x] **Week 3:** CSV / webhook settlement import, matching engine, discrepancy API, roles + JWT, keyset pagination, outbox events
 - [ ] **Week 4:** React + TypeScript audit portal with a generated client

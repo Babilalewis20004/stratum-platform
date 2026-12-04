@@ -20,6 +20,20 @@ public final class LedgerExceptions {
         }
     }
 
+    /** The request is malformed in a way bean validation can't express, e.g. a bad cursor or CSV header (HTTP 400). */
+    public static class InvalidRequestException extends RuntimeException {
+        public InvalidRequestException(String message) {
+            super(message);
+        }
+    }
+
+    /** A webhook failed signature or timestamp verification (HTTP 401). Message is not shown to the caller. */
+    public static class WebhookAuthenticationException extends RuntimeException {
+        public WebhookAuthenticationException(String message) {
+            super(message);
+        }
+    }
+
     /** The request conflicts with the current state, e.g. reversing an already-reversed transaction (HTTP 409). */
     public static class ConflictException extends RuntimeException {
         public ConflictException(String message) {

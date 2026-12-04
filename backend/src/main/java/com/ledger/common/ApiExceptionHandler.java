@@ -3,9 +3,13 @@ package com.ledger.common;
 import com.ledger.common.LedgerExceptions.ConflictException;
 import com.ledger.common.LedgerExceptions.IdempotencyKeyReusedException;
 import com.ledger.common.LedgerExceptions.InsufficientFundsException;
+import com.ledger.common.LedgerExceptions.InvalidRequestException;
+import com.ledger.common.LedgerExceptions.WebhookAuthenticationException;
 import com.ledger.common.LedgerExceptions.LedgerRuleException;
 import com.ledger.common.LedgerExceptions.NotFoundException;
 import java.net.URI;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -21,6 +25,7 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExcep
 public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 
     private static final String TYPE_BASE = "https://ledger.example/problems/";
+    private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);
 
     @ExceptionHandler(NotFoundException.class)
     ProblemDetail notFound(NotFoundException ex) {
@@ -35,6 +40,19 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(LedgerRuleException.class)
     ProblemDetail ledgerRule(LedgerRuleException ex) {
         return problem(HttpStatus.UNPROCESSABLE_CONTENT, "ledger-rule-violation", "Ledger rule violated", ex.getMessage());
+    }
+
+    @ExceptionHandler(InvalidRequestException.class)
+    ProblemDetail invalidRequest(InvalidRequestException ex) {
+        return problem(HttpStatus.BAD_REQUEST, "invalid-request", "Invalid request", ex.getMessage());
+    }
+
+    @ExceptionHandler(WebhookAuthenticationException.class)
+    ProblemDetail webhookAuth(WebhookAuthenticationException ex) {
+        log.warn("Rejected webhook: {}", ex.getMessage());
+        // Deliberately vague: don't tell an attacker which check failed.
+        return problem(HttpStatus.UNAUTHORIZED, "webhook-unauthorized", "Unauthorized",
+                "Webhook signature verification failed.");
     }
 
     @ExceptionHandler(ConflictException.class)
