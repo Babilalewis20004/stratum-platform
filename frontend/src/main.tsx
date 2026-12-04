@@ -1,0 +1,45 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { BrowserRouter, Navigate, Route, Routes } from "react-router";
+import { ApiError } from "./api/client";
+import { Layout } from "./components/Layout";
+import { AccountDetailPage } from "./pages/AccountDetailPage";
+import { AccountsPage } from "./pages/AccountsPage";
+import { LoginPage } from "./pages/LoginPage";
+import { ReconciliationPage } from "./pages/ReconciliationPage";
+import { SettlementPage } from "./pages/SettlementPage";
+import { TransactionPage } from "./pages/TransactionPage";
+import { TransferPage } from "./pages/TransferPage";
+import "./styles.css";
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 10_000,
+      // Don't retry client errors (403, 404, ...): they won't change on retry.
+      retry: (failures, error) => !(error instanceof ApiError && error.status < 500) && failures < 2,
+    },
+  },
+});
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <QueryClientProvider client={queryClient}>
+      <BrowserRouter>
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route element={<Layout />}>
+            <Route path="/accounts" element={<AccountsPage />} />
+            <Route path="/accounts/:id" element={<AccountDetailPage />} />
+            <Route path="/transactions/:id" element={<TransactionPage />} />
+            <Route path="/transfers" element={<TransferPage />} />
+            <Route path="/reconciliation" element={<ReconciliationPage />} />
+            <Route path="/reconciliation/settlements/:id" element={<SettlementPage />} />
+          </Route>
+          <Route path="*" element={<Navigate to="/accounts" replace />} />
+        </Routes>
+      </BrowserRouter>
+    </QueryClientProvider>
+  </StrictMode>,
+);

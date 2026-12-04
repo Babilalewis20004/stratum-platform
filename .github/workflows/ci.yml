@@ -34,3 +34,32 @@ jobs:
         with:
           name: test-report
           path: backend/build/reports/tests/test
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+
+      # The backend job guarantees openapi.json matches the code; this guarantees the
+      # TypeScript client matches openapi.json. Together: API drift can't merge unnoticed.
+      - name: Fail if generated API client is stale
+        run: |
+          npm run generate:api
+          git diff --exit-code -- src/api/schema.d.ts
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Typecheck and build
+        run: npm run build

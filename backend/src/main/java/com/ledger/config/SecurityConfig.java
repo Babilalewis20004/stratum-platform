@@ -6,6 +6,9 @@ import static com.ledger.security.Roles.RECONCILER;
 
 import com.ledger.security.TokenService;
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
@@ -13,7 +16,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
-import org.springframework.security.config.Customizer;
+import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.crypto.factory.PasswordEncoderFactories;
@@ -57,9 +60,25 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/api/v1/settlements/**",
                                 "/api/v1/reconciliation/**").hasRole(RECONCILER)
                         .anyRequest().denyAll())
-                .httpBasic(Customizer.withDefaults())
+                .httpBasic(basic -> basic.authenticationEntryPoint(SecurityConfig::unauthorized))
+                .exceptionHandling(e -> e.authenticationEntryPoint(SecurityConfig::unauthorized))
                 .oauth2ResourceServer(o -> o.jwt(jwt -> jwt.jwtAuthenticationConverter(rolesFromClaim())))
                 .build();
+    }
+
+    /**
+     * 401 as RFC 9457 problem JSON with a Bearer challenge. Deliberately NOT
+     * {@code WWW-Authenticate: Basic}: browsers answer a Basic challenge with their native
+     * login pop-up, which would hijack the portal's own sign-in form on a wrong password.
+     */
+    private static void unauthorized(HttpServletRequest request, HttpServletResponse response,
+                                     AuthenticationException ex) throws IOException {
+        response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+        response.setHeader("WWW-Authenticate", "Bearer realm=\"ledger\"");
+        response.setContentType("application/problem+json");
+        response.getWriter().write("""
+                {"type":"https://ledger.example/problems/unauthorized","title":"Unauthorized","status":401,\
+                "detail":"Valid credentials are required."}""");
     }
 
     @Bean

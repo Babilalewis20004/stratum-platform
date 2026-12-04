@@ -1,5 +1,6 @@
 package com.ledger.account;
 
+import com.ledger.common.ApiNullable;
 import com.ledger.common.Cursor;
 import com.ledger.common.Page;
 import java.time.OffsetDateTime;
@@ -33,7 +34,7 @@ public class AccountQueries {
      * One line of an account's audit trail. {@code signedAmountMinorUnits} is the entry's effect
      * on this account's balance under its normal-balance convention.
      */
-    public record StatementLine(UUID entryId, UUID transactionId, String referenceCode, String description,
+    public record StatementLine(UUID entryId, UUID transactionId, String referenceCode, @ApiNullable String description,
                                 String transactionStatus, Direction direction, long amountMinorUnits,
                                 long signedAmountMinorUnits, OffsetDateTime createdAt) {
     }

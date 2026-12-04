@@ -1,5 +1,6 @@
 package com.ledger.reconciliation;
 
+import com.ledger.common.ApiNullable;
 import com.ledger.common.LedgerExceptions.InvalidRequestException;
 import com.ledger.reconciliation.ReconciliationTypes.IncomingSettlement;
 import com.ledger.reconciliation.ReconciliationTypes.RunSummary;
@@ -57,7 +58,7 @@ public class WebhookController {
             @NotNull LocalDate settlementDate) {
     }
 
-    public record WebhookResponse(UUID settlementId, boolean duplicate, RunSummary matching) {
+    public record WebhookResponse(UUID settlementId, boolean duplicate, @ApiNullable RunSummary matching) {
     }
 
     @PostMapping(path = "/api/v1/webhooks/settlements/{source}", consumes = "application/json")

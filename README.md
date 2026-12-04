@@ -2,16 +2,42 @@
 
 An immutable, double-entry ledger with ledger rules enforced in **both** the application and PostgreSQL.
 
-**Stack:** Java 21 · Spring Boot 4.2 · Spring Data JPA · Spring Security · Flyway · PostgreSQL 16 · Testcontainers · springdoc-openapi
+**Backend:** Java 21 · Spring Boot 4.2 · Spring Data JPA · Spring Security · Flyway · PostgreSQL 16 · Testcontainers · springdoc-openapi
+**Portal:** React 19 · TypeScript 6 · Vite 8 · TanStack Query · React Router · client types generated from the OpenAPI spec
 
 ## Quick start
 
 ```bash
-docker compose up -d --build          # Postgres + API on :8080
-curl localhost:8080/actuator/health
+docker compose up -d --build          # Postgres, API on :8080, portal on :3000
 ```
 
+Open **http://localhost:3000** and sign in as `operator`, `reconciler` or `auditor` (password = username, dev only).
 Swagger UI: http://localhost:8080/swagger-ui.html · Spec: [`backend/openapi.json`](backend/openapi.json)
+
+Portal development with hot reload (with the API running on :8080):
+
+```bash
+cd frontend && npm install && npm run dev   # http://localhost:5173, proxies /api to :8080
+```
+
+## Audit portal
+
+| Page | What it shows |
+|---|---|
+| **Accounts** | Balances (newest first, keyset-paged), new-account form (Operator) |
+| **Account** | Balance, normal side, and the append-only ledger history with each entry's signed effect |
+| **Transaction** | Debit and credit legs with totals (the zero-sum check made visible); one-click reversal with its own idempotency key |
+| **Transfer simulator** | Sends a transfer, then *Retry same key*, *5× in parallel* and *Change body, same key*. The response log shows one posting, replayed responses, and a 422 for key reuse |
+| **Reconciliation** | CSV import with per-row errors, Run matching, and a work queue filtered by status |
+| **Settlement** | Bank-vs-ledger comparison with the difference, manual match and write-off forms (sending `expectedVersion`), and the audit trail |
+
+How the portal stays honest:
+
+- **Exact types end to end:** `npm run generate:api` turns `backend/openapi.json` into `src/api/schema.d.ts`. The backend publishes every response field as required, and marks only genuinely nullable ones as `T | null` (`@ApiNullable`), so TypeScript knows exactly what can be missing. `Idempotency-Key` is a *required* typed header, so a transfer call that forgets it doesn't compile.
+- **CI drift checks:** the backend job fails if `openapi.json` doesn't match the code, and the frontend job fails if `schema.d.ts` doesn't match `openapi.json`.
+- **Money never touches floating point:** amounts stay integer minor units. Formatting and parsing use string and BigInt arithmetic, decimals per currency come from `Intl` (JPY has 0), and input with too many decimals is rejected, not rounded.
+- **Sessions:** the JWT is held in `sessionStorage` (cleared when the tab closes) and dropped on expiry or on any 401. The API's 401 carries a `Bearer` challenge, never `Basic`, so a wrong password shows the portal's own message instead of the browser's native login pop-up.
+- **Same origin:** nginx serves the built portal and proxies `/api`, as does Vite in development, so the API needs no CORS configuration.
 
 ## Users, roles and authentication
 
@@ -95,6 +121,7 @@ State changes append an event to `outbox_events` **in the same database transact
 
 ```bash
 cd backend && ./gradlew build     # needs Docker running (Testcontainers)
+cd frontend && npm test           # money, API error and session unit tests
 ```
 
 ## Invariants and where they're enforced
@@ -128,4 +155,4 @@ cd backend && ./gradlew build     # needs Docker running (Testcontainers)
 - [x] **Week 1:** schema, invariants in the database, core posting engine, CI, OpenAPI
 - [x] **Week 2:** `Idempotency-Key` handling, concurrency tests (50 threads, A↔B deadlock test), reversals
 - [x] **Week 3:** CSV / webhook settlement import, matching engine, discrepancy API, roles + JWT, keyset pagination, outbox events
-- [ ] **Week 4:** React + TypeScript audit portal with a generated client
+- [x] **Week 4:** React + TypeScript audit portal with a generated client, nginx container, CI for both halves

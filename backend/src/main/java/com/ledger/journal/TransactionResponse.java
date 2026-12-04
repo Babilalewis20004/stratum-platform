@@ -1,6 +1,7 @@
 package com.ledger.journal;
 
 import com.ledger.account.Direction;
+import com.ledger.common.ApiNullable;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
@@ -8,10 +9,10 @@ import java.util.UUID;
 public record TransactionResponse(
         UUID id,
         String referenceCode,
-        String description,
+        @ApiNullable String description,
         String currency,
         TransactionStatus status,
-        UUID reversesTransactionId,
+        @ApiNullable UUID reversesTransactionId,
         OffsetDateTime createdAt,
         List<EntryResponse> entries) {
 

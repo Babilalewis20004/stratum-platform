@@ -58,6 +58,18 @@ class Week3ApiIntegrationTest {
     }
 
     @Test
+    void wrongPasswordNeverTriggersTheBrowsersBasicAuthPopup() throws Exception {
+        for (HttpResponse<String> res : List.of(
+                send("POST", "/api/v1/auth/token", basic("operator", "wrong"), null, null),
+                send("GET", "/api/v1/accounts", null, null, null))) {
+            assertThat(res.statusCode()).isEqualTo(401);
+            assertThat(res.headers().allValues("WWW-Authenticate")).noneMatch(v -> v.startsWith("Basic"));
+            assertThat(res.headers().firstValue("Content-Type")).hasValueSatisfying(
+                    ct -> assertThat(ct).contains("application/problem+json"));
+        }
+    }
+
+    @Test
     void forgedOrBadCredentialsAreRejected() throws Exception {
         assertThat(send("GET", "/api/v1/accounts", "Bearer not.a.jwt", null, null).statusCode()).isEqualTo(401);
         assertThat(send("POST", "/api/v1/auth/token", basic("operator", "wrong"), null, null).statusCode())

@@ -1,5 +1,6 @@
 package com.ledger.reconciliation;
 
+import com.ledger.common.ApiNullable;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -25,18 +26,18 @@ public final class ReconciliationTypes {
             UUID importId,
             String source,
             String externalReference,
-            String ledgerReference,
+            @ApiNullable String ledgerReference,
             String currency,
             long amountMinorUnits,
             LocalDate settlementDate,
             SettlementStatus status,
-            DiscrepancyReason discrepancyReason,
-            MatchMethod matchMethod,
-            UUID matchedTransactionId,
-            UUID candidateTransactionId,
-            String resolutionNote,
-            String resolvedBy,
-            OffsetDateTime resolvedAt,
+            @ApiNullable DiscrepancyReason discrepancyReason,
+            @ApiNullable MatchMethod matchMethod,
+            @ApiNullable UUID matchedTransactionId,
+            @ApiNullable UUID candidateTransactionId,
+            @ApiNullable String resolutionNote,
+            @ApiNullable String resolvedBy,
+            @ApiNullable OffsetDateTime resolvedAt,
             long version,
             OffsetDateTime createdAt) {
     }
@@ -49,7 +50,8 @@ public final class ReconciliationTypes {
     public record RowError(int row, String message) {
     }
 
-    public record ImportResult(UUID importId, String source, Channel channel, String fileName, String importedBy,
+    public record ImportResult(UUID importId, String source, Channel channel, @ApiNullable String fileName,
+                               String importedBy,
                                int totalRows, int acceptedRows, int duplicateRows, int rejectedRows,
                                OffsetDateTime createdAt, List<RowError> errors) {
     }
@@ -58,7 +60,8 @@ public final class ReconciliationTypes {
                              int stillUnmatched) {
     }
 
-    public record ReconciliationEvent(UUID id, UUID settlementId, String eventType, String actor, String detail,
+    public record ReconciliationEvent(UUID id, UUID settlementId, String eventType, String actor,
+                                      @ApiNullable String detail,
                                       OffsetDateTime createdAt) {
     }
 }
