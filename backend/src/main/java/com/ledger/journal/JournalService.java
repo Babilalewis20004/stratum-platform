@@ -3,6 +3,8 @@ package com.ledger.journal;
 import com.ledger.account.Account;
 import com.ledger.account.AccountRepository;
 import com.ledger.account.BalanceUpdater;
+import com.ledger.account.Direction;
+import com.ledger.common.LedgerExceptions.ConflictException;
 import com.ledger.common.LedgerExceptions.LedgerRuleException;
 import com.ledger.common.LedgerExceptions.NotFoundException;
 import java.time.OffsetDateTime;
@@ -44,6 +46,43 @@ public class JournalService {
      */
     @Transactional
     public PostedTransaction post(Posting posting) {
+        return postInternal(posting, null);
+    }
+
+    /**
+     * Reverses a posted transaction by posting its mirror image (every leg's direction flipped)
+     * and marking the original REVERSED. Nothing is updated or deleted in the ledger itself.
+     * Fails with insufficient funds if the money has already moved on, exactly as a forward
+     * posting would.
+     */
+    @Transactional
+    public PostedTransaction reverse(UUID transactionId, String referenceCode, String description) {
+        // Lock first: two concurrent reversals of the same transaction serialize here.
+        JournalTransaction original = transactions.lockById(transactionId)
+                .orElseThrow(() -> new NotFoundException("transaction " + transactionId + " not found"));
+        if (original.getStatus() == TransactionStatus.REVERSED) {
+            throw new ConflictException("transaction " + transactionId + " is already reversed");
+        }
+        if (original.getReversesTransactionId() != null) {
+            throw new ConflictException("transaction " + transactionId
+                    + " is itself a reversal; post a new transaction instead");
+        }
+
+        List<Posting.Leg> mirrored = entries.findByTransactionIdOrderByDirectionDescIdAsc(transactionId).stream()
+                .map(e -> new Posting.Leg(e.getAccountId(),
+                        e.getDirection() == Direction.DEBIT ? Direction.CREDIT : Direction.DEBIT,
+                        e.getAmountMinorUnits()))
+                .toList();
+        String ref = referenceCode != null ? referenceCode : "REV-" + original.getReferenceCode();
+        String desc = description != null ? description : "Reversal of " + transactionId;
+
+        PostedTransaction reversal = postInternal(new Posting(ref, desc, original.getCurrency(), mirrored),
+                original.getId());
+        original.markReversed();
+        return reversal;
+    }
+
+    private PostedTransaction postInternal(Posting posting, UUID reversesTransactionId) {
         Set<UUID> accountIds = new HashSet<>();
         posting.legs().forEach(leg -> accountIds.add(leg.accountId()));
 
@@ -71,7 +110,8 @@ public class JournalService {
         netEffect.forEach((id, delta) -> balanceUpdater.apply(locked.get(id), delta));
 
         JournalTransaction tx = transactions.save(
-                new JournalTransaction(posting.referenceCode(), posting.description(), posting.currency(), null));
+                new JournalTransaction(posting.referenceCode(), posting.description(), posting.currency(),
+                        reversesTransactionId));
         OffsetDateTime now = tx.getCreatedAt();
         List<LedgerEntry> saved = new ArrayList<>();
         for (Posting.Leg leg : posting.legs()) {

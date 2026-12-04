@@ -20,6 +20,20 @@ public final class LedgerExceptions {
         }
     }
 
+    /** The request conflicts with the current state, e.g. reversing an already-reversed transaction (HTTP 409). */
+    public static class ConflictException extends RuntimeException {
+        public ConflictException(String message) {
+            super(message);
+        }
+    }
+
+    /** An Idempotency-Key was reused with a different request payload (HTTP 422). */
+    public static class IdempotencyKeyReusedException extends RuntimeException {
+        public IdempotencyKeyReusedException(String message) {
+            super(message);
+        }
+    }
+
     /** A posting would take an account below zero when it does not allow negative balances (HTTP 422). */
     public static class InsufficientFundsException extends LedgerRuleException {
         public InsufficientFundsException(String message) {

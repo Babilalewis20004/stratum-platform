@@ -55,6 +55,11 @@ public class JournalTransaction implements Persistable<UUID> {
         this.createdAt = OffsetDateTime.now();
     }
 
+    /** POSTED -> REVERSED is the only state change the database permits. */
+    void markReversed() {
+        this.status = TransactionStatus.REVERSED;
+    }
+
     @PostLoad
     @PostPersist
     void markNotNew() {

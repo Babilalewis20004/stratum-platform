@@ -10,6 +10,7 @@ import com.ledger.TestcontainersConfiguration;
 import com.ledger.account.Account;
 import com.ledger.account.AccountService;
 import com.ledger.account.AccountType;
+import com.ledger.common.LedgerExceptions.ConflictException;
 import com.ledger.common.LedgerExceptions.InsufficientFundsException;
 import com.ledger.common.LedgerExceptions.LedgerRuleException;
 import com.ledger.common.LedgerExceptions.NotFoundException;
@@ -103,6 +104,48 @@ class JournalServiceIntegrationTest {
         assertThat(accounts.get(alice.getId()).getBalanceMinorUnits()).isEqualTo(4_000);
         assertThat(accounts.get(bob.getId()).getBalanceMinorUnits()).isEqualTo(6_000);
         assertThat(LedgerAuditQueries.accountsWithBalanceDrift(jdbc)).isEmpty();
+    }
+
+    @Test
+    void reversalPostsMirrorEntriesAndMarksOriginal() {
+        var original = journal.post(twoLeg("TRF-R1", alice.getId(), bob.getId(), 3_000));
+
+        var reversal = journal.reverse(original.transaction().getId(), null, null);
+
+        assertThat(reversal.transaction().getReversesTransactionId()).isEqualTo(original.transaction().getId());
+        assertThat(reversal.transaction().getReferenceCode()).isEqualTo("REV-TRF-R1");
+        assertThat(reversal.entries()).extracting(LedgerEntry::getAccountId, LedgerEntry::getDirection)
+                .containsExactlyInAnyOrder(
+                        org.assertj.core.groups.Tuple.tuple(alice.getId(), CREDIT),
+                        org.assertj.core.groups.Tuple.tuple(bob.getId(), DEBIT));
+        assertThat(journal.get(original.transaction().getId()).transaction().getStatus())
+                .isEqualTo(TransactionStatus.REVERSED);
+        assertThat(accounts.get(alice.getId()).getBalanceMinorUnits()).isEqualTo(10_000);
+        assertThat(accounts.get(bob.getId()).getBalanceMinorUnits()).isZero();
+        assertThat(LedgerAuditQueries.accountsWithBalanceDrift(jdbc)).isEmpty();
+    }
+
+    @Test
+    void cannotReverseTwiceOrReverseAReversal() {
+        var original = journal.post(twoLeg("TRF-R2", alice.getId(), bob.getId(), 100));
+        var reversal = journal.reverse(original.transaction().getId(), null, null);
+
+        assertThatThrownBy(() -> journal.reverse(original.transaction().getId(), null, null))
+                .isInstanceOf(ConflictException.class).hasMessageContaining("already reversed");
+        assertThatThrownBy(() -> journal.reverse(reversal.transaction().getId(), null, null))
+                .isInstanceOf(ConflictException.class).hasMessageContaining("itself a reversal");
+    }
+
+    @Test
+    void reversalFailsIfFundsHaveMovedOn() {
+        var original = journal.post(twoLeg("TRF-R3", alice.getId(), bob.getId(), 1_000));
+        Account carol = accounts.create("Carol", AccountType.LIABILITY, "GBP", false);
+        journal.post(twoLeg("TRF-R3b", bob.getId(), carol.getId(), 1_000));   // Bob spends it
+
+        assertThatThrownBy(() -> journal.reverse(original.transaction().getId(), null, null))
+                .isInstanceOf(InsufficientFundsException.class);
+        assertThat(journal.get(original.transaction().getId()).transaction().getStatus())
+                .isEqualTo(TransactionStatus.POSTED);
     }
 
     private static Posting twoLeg(String ref, UUID debit, UUID credit, long amount) {

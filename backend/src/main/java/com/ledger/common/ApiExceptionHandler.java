@@ -1,5 +1,7 @@
 package com.ledger.common;
 
+import com.ledger.common.LedgerExceptions.ConflictException;
+import com.ledger.common.LedgerExceptions.IdempotencyKeyReusedException;
 import com.ledger.common.LedgerExceptions.InsufficientFundsException;
 import com.ledger.common.LedgerExceptions.LedgerRuleException;
 import com.ledger.common.LedgerExceptions.NotFoundException;
@@ -33,6 +35,17 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(LedgerRuleException.class)
     ProblemDetail ledgerRule(LedgerRuleException ex) {
         return problem(HttpStatus.UNPROCESSABLE_CONTENT, "ledger-rule-violation", "Ledger rule violated", ex.getMessage());
+    }
+
+    @ExceptionHandler(ConflictException.class)
+    ProblemDetail conflict(ConflictException ex) {
+        return problem(HttpStatus.CONFLICT, "conflict", "Conflict", ex.getMessage());
+    }
+
+    @ExceptionHandler(IdempotencyKeyReusedException.class)
+    ProblemDetail idempotencyKeyReused(IdempotencyKeyReusedException ex) {
+        return problem(HttpStatus.UNPROCESSABLE_CONTENT, "idempotency-key-reused",
+                "Idempotency key reused with a different request", ex.getMessage());
     }
 
     @ExceptionHandler(DataIntegrityViolationException.class)

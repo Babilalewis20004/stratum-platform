@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
@@ -43,7 +44,7 @@ class ApiIntegrationTest {
         String alice = id(post("/api/v1/accounts", OPERATOR,
                 "{\"ownerName\":\"Alice\",\"accountType\":\"LIABILITY\",\"currency\":\"GBP\"}"));
 
-        HttpResponse<String> transfer = post("/api/v1/transfers", OPERATOR, """
+        HttpResponse<String> transfer = post("/api/v1/transfers", OPERATOR, newKey(), """
                 {"debitAccountId":"%s","creditAccountId":"%s","amountMinorUnits":1234,
                  "currency":"GBP","referenceCode":"DEP-API-1"}""".formatted(cash, alice));
         assertThat(transfer.statusCode()).isEqualTo(201);
@@ -65,13 +66,77 @@ class ApiIntegrationTest {
         String b = id(post("/api/v1/accounts", OPERATOR,
                 "{\"ownerName\":\"B\",\"accountType\":\"LIABILITY\",\"currency\":\"GBP\"}"));
 
-        HttpResponse<String> res = post("/api/v1/transfers", OPERATOR, """
+        HttpResponse<String> res = post("/api/v1/transfers", OPERATOR, newKey(), """
                 {"debitAccountId":"%s","creditAccountId":"%s","amountMinorUnits":1,
                  "currency":"GBP","referenceCode":"OD-1"}""".formatted(a, b));
         assertThat(res.statusCode()).isEqualTo(422);
         assertThat(res.headers().firstValue("Content-Type")).hasValueSatisfying(
                 ct -> assertThat(ct).contains("application/problem+json"));
         assertThat(res.body()).contains("insufficient-funds");
+    }
+
+    @Test
+    void transferRequiresIdempotencyKey() throws Exception {
+        HttpResponse<String> res = post("/api/v1/transfers", OPERATOR, """
+                {"debitAccountId":"%s","creditAccountId":"%s","amountMinorUnits":1,
+                 "currency":"GBP","referenceCode":"NOKEY"}""".formatted(UUID.randomUUID(), UUID.randomUUID()));
+        assertThat(res.statusCode()).isEqualTo(400);
+        assertThat(res.body()).contains("Idempotency-Key");
+    }
+
+    @Test
+    void retryWithSameKeyReplaysOriginalResponseWithoutPostingAgain() throws Exception {
+        String cash = createAccount("Cash", "ASSET");
+        String alice = createAccount("Alice", "LIABILITY");
+        String key = newKey();
+        String body = """
+                {"debitAccountId":"%s","creditAccountId":"%s","amountMinorUnits":500,
+                 "currency":"GBP","referenceCode":"RETRY-1"}""".formatted(cash, alice);
+
+        HttpResponse<String> first = post("/api/v1/transfers", OPERATOR, key, body);
+        HttpResponse<String> retry = post("/api/v1/transfers", OPERATOR, key, body);
+
+        assertThat(first.statusCode()).isEqualTo(201);
+        assertThat(first.headers().firstValue("Idempotent-Replayed")).hasValue("false");
+        assertThat(retry.statusCode()).isEqualTo(201);
+        assertThat(retry.headers().firstValue("Idempotent-Replayed")).hasValue("true");
+        assertThat(id(retry)).isEqualTo(id(first));
+        assertThat(get("/api/v1/accounts/" + alice, AUDITOR).body()).contains("\"balanceMinorUnits\":500");
+    }
+
+    @Test
+    void sameKeyWithDifferentBodyIsRejected() throws Exception {
+        String cash = createAccount("Cash", "ASSET");
+        String alice = createAccount("Alice", "LIABILITY");
+        String key = newKey();
+        String template = """
+                {"debitAccountId":"%s","creditAccountId":"%s","amountMinorUnits":%d,
+                 "currency":"GBP","referenceCode":"MISMATCH-1"}""";
+
+        assertThat(post("/api/v1/transfers", OPERATOR, key, template.formatted(cash, alice, 100)).statusCode())
+                .isEqualTo(201);
+        HttpResponse<String> res = post("/api/v1/transfers", OPERATOR, key, template.formatted(cash, alice, 999));
+        assertThat(res.statusCode()).isEqualTo(422);
+        assertThat(res.body()).contains("idempotency-key-reused");
+    }
+
+    @Test
+    void reverseOverHttp() throws Exception {
+        String cash = createAccount("Cash", "ASSET");
+        String alice = createAccount("Alice", "LIABILITY");
+        String txId = id(post("/api/v1/transfers", OPERATOR, newKey(), """
+                {"debitAccountId":"%s","creditAccountId":"%s","amountMinorUnits":700,
+                 "currency":"GBP","referenceCode":"TO-REVERSE"}""".formatted(cash, alice)));
+
+        HttpResponse<String> rev = post("/api/v1/transactions/" + txId + "/reversals", OPERATOR, newKey(), "");
+        assertThat(rev.statusCode()).isEqualTo(201);
+        assertThat(rev.body()).contains("\"reversesTransactionId\":\"" + txId + "\"", "REV-TO-REVERSE");
+
+        assertThat(get("/api/v1/transactions/" + txId, AUDITOR).body()).contains("\"status\":\"REVERSED\"");
+        assertThat(get("/api/v1/accounts/" + alice, AUDITOR).body()).contains("\"balanceMinorUnits\":0");
+
+        HttpResponse<String> again = post("/api/v1/transactions/" + txId + "/reversals", OPERATOR, newKey(), "");
+        assertThat(again.statusCode()).isEqualTo(409);
     }
 
     @Test
@@ -104,13 +169,30 @@ class ApiIntegrationTest {
     }
 
     private HttpResponse<String> post(String path, String auth, String json) throws IOException, InterruptedException {
+        return post(path, auth, null, json);
+    }
+
+    private HttpResponse<String> post(String path, String auth, String idempotencyKey, String json)
+            throws IOException, InterruptedException {
         HttpRequest.Builder b = HttpRequest.newBuilder(uri(path))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(json));
         if (auth != null) {
             b.header("Authorization", auth);
         }
+        if (idempotencyKey != null) {
+            b.header("Idempotency-Key", idempotencyKey);
+        }
         return http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private String createAccount(String owner, String type) throws IOException, InterruptedException {
+        return id(post("/api/v1/accounts", OPERATOR,
+                "{\"ownerName\":\"%s\",\"accountType\":\"%s\",\"currency\":\"GBP\"}".formatted(owner, type)));
+    }
+
+    private static String newKey() {
+        return UUID.randomUUID().toString();
     }
 
     private HttpResponse<String> get(String path, String auth) throws IOException, InterruptedException {
