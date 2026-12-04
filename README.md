@@ -128,42 +128,88 @@ State changes append an event to `outbox_events` **in the same database transact
 
 ## API gateway and distributed rate limiter (`gateway/`)
 
-Spring Cloud Gateway (reactive, Netty) in front of the ledger. Rate limiting uses its own **token bucket in Redis**, so every gateway instance enforces one shared limit.
+Spring Cloud Gateway (reactive, Netty) in front of the ledger. Rate limiting uses its own **token buckets and sliding windows in Redis**, so every gateway instance enforces one shared limit.
 
 ```bash
 curl -i -u auditor:auditor localhost:8000/api/v1/accounts
-# RateLimit-Limit: 30   RateLimit-Remaining: 29   RateLimit-Reset: 1
+# Gateway-RateLimit-Policy: default   RateLimit-Limit: 30   RateLimit-Remaining: 29   RateLimit-Reset: 1
 ```
-
-**Policy** (`gateway.rate-limit.policies.default` in [`application.yml`](gateway/src/main/resources/application.yml)): a request must pass **both** buckets.
-
-| Bucket | Keyed by | Burst | Sustained | Stops |
-|---|---|---|---|---|
-| per IP | client address | 120 | 20/s | One machine flooding, including with made-up credentials |
-| per client | hash of the `Authorization` header (anonymous requests fall back to IP) | 30 | 5/s | One user or token hogging the API |
 
 Over the limit, the gateway answers **`429`** itself and the ledger never sees the request. The response carries `Retry-After`, the `RateLimit-*` headers and the same RFC 9457 problem JSON the ledger uses. API docs aren't limited, and paths outside the routes are `404` without being proxied.
 
-**How the limiter works** ([`token_bucket.lua`](gateway/src/main/resources/scripts/token_bucket.lua)):
+### Policies per route
 
-- **One atomic Lua call per request.** It refills each bucket for the time elapsed, checks it, and charges it. With no read-then-write gap, concurrent requests on any number of instances can't both spend the last token.
-- **All-or-nothing across buckets.** Tokens are taken only if *every* bucket can pay, so a request refused by the per-client bucket costs nothing in the per-IP one.
-- **Redis's clock (`TIME`), never the gateway's.** Instances with skewed clocks still agree on how much has refilled.
-- **No timers.** Tokens are computed lazily from the elapsed time. Each key expires once its bucket would be full again, so Redis holds state only for recently active clients.
-- **Clients keyed by a credential hash, not the claimed identity.** The gateway doesn't verify passwords (the ledger does). Keying on the user name would let anyone send `operator:wrong` until the real operator is locked out. A hash means sharing a bucket requires the exact credential. The per-IP bucket covers the opposite trick of inventing new credentials.
+Each route picks a policy, and a request must pass **every** limit in it that applies to the caller ([`application.yml`](gateway/src/main/resources/application.yml)):
+
+| Policy | Routes | Limits | Why |
+|---|---|---|---|
+| `auth` | `POST /auth/token` | sliding window: 20/min per IP, 5/min per credential | Each attempt costs the ledger a bcrypt check. Password guessing needs a strict quota |
+| `money` | `POST /transfers`, `POST /transactions/*/reversals` | per IP 60 (10/s); per client 10 (2/s) **and** 300/min; **global** 200 (100/s) | Postings lock account rows. The global cap protects total posting throughput |
+| `bulk` | `POST /settlements/imports`, `POST /reconciliation/runs` | per client 6/min, global 30/min | These scan whole tables |
+| `default` | everything else under `/api` | per IP 120 (20/s); per client 30 (5/s), **auditors 60 (10/s)** | Auditors page through history in bulk |
+
+**The two algorithms:**
+
+- **Token bucket:** a burst up to *capacity*, then a sustained *refill* rate. Good for smoothing ordinary traffic.
+- **Sliding-window log:** at most *N* in **any** window, stored as one sorted-set entry per request. It has no boundary burst: a fixed window lets a client fit 2N requests into a short span by straddling the reset, and the tests show a sliding window doesn't. Memory is O(N) per key, so capacity is capped at 10,000, and above that a token bucket is the right tool.
+
+### Who the caller is
+
+- **Bearer tokens are verified at the edge**, using the ledger's HS256 secret and issuer. A valid token buckets the caller by its **subject**, so logging in again for a fresh token doesn't reset anyone's allowance. Its `roles` select role-specific limits.
+- **Anything the gateway can't verify** is the pseudo-role `UNVERIFIED` and is bucketed by a **hash of the `Authorization` header**, never by the name in it. That covers HTTP Basic (only the ledger can check passwords) and forged, expired or foreign tokens.
+  - Claiming `AUDITOR` in a forged token earns nothing.
+  - `Basic operator:wrong` can't drain the real operator's bucket.
+  - Inventing new credentials does get a fresh per-client bucket, which is why every policy also has a per-IP limit.
+  - The gateway still forwards these requests, and the ledger answers 401.
 - **`X-Forwarded-For` is trusted only as far as configured** (`TRUSTED_PROXIES`, 1 behind the portal's nginx). The gateway reads the entry appended by the outermost trusted proxy; anything further left is client-supplied and ignored. The gateway must therefore only be reachable through that proxy (port 8000 is published for local use only).
-- **If Redis is down or slower than 250 ms:** `fail-open: true` (default) passes traffic through unlimited and logs it, favouring availability. `fail-open: false` answers `503`, favouring protection.
 
-**Tests** (real Redis via Testcontainers):
+### How the limiter works ([`rate_limit.lua`](gateway/src/main/resources/scripts/rate_limit.lua))
 
-- **Two gateway instances** (separate connection pools) fire 400 concurrent requests at a 50-token bucket. Exactly 50 are allowed.
-- The burst, then continuous refill, then `Retry-After` for a multi-token cost. A refusal charges no other bucket, and idle keys expire.
-- End to end over HTTP against a stub ledger:
+- **One atomic Lua call per request, covering every limit.** It refills or trims each limit, checks it, and charges it. With no read-then-write gap, concurrent requests on any number of instances can't both take the last slot.
+- **All-or-nothing.** Every limit is charged only if *every* limit has room. A request refused by the per-client window costs nothing in the per-IP bucket.
+- **Redis's clock (`TIME`), never the gateway's.** Instances with skewed clocks still agree.
+- **Unique window entries.** Entries are named `<µs timestamp>-<position>`, so hundreds of requests in the same microsecond can't collapse into one entry and undercount.
+- **No timers, bounded memory.** Buckets are computed lazily from the elapsed time, and every key expires as soon as it would be empty or full again.
+- **If Redis is down or slower than 250 ms:** `fail-open: true` (default) passes traffic through unlimited and logs it, favouring availability. `fail-open: false` answers `503`, favouring protection. The gateway starts either way.
+
+### Changing limits at runtime
+
+Use this during an incident. Permanent changes belong in `application.yml`, reviewed like code.
+
+```bash
+curl localhost:8001/admin/ratelimits                       # policies in force, marking overrides
+curl -X PUT localhost:8001/admin/ratelimits/money -H 'Content-Type: application/json' \
+  -d '{"limits":[{"key":"client","algorithm":"sliding-window","capacity":2,"window":"PT1M"}]}'
+curl -X DELETE localhost:8001/admin/ratelimits/money       # back to the default
+```
+
+- **Storage and propagation:** overrides are stored in Redis and announced over **pub/sub**, so every instance applies them within milliseconds. Each instance also **re-reads every 10 s**, because pub/sub drops messages sent while it is reconnecting. A new instance loads the overrides already in force. If Redis is unreachable, the last overrides seen stay in force.
+- **Validation:** an override is validated before it's stored. A typo, an unknown field or an impossible limit (cost > capacity) gets a `400` explaining why, and changes nothing. A corrupt stored override is ignored, and the default stays in force.
+- **Audit:** every change, and every rejected change, is logged.
+- **Private by construction:** the API exists **only on the management port**, and a test checks it's `404` on the public one. It is registered in the management child context and excluded from component scanning, so merging the two ports would remove the API rather than expose it. **Never publish port 8001 outside development.**
+
+### Tests (58, real Redis via Testcontainers)
+
+- **Two gateway instances** (separate connection pools) fire 400 concurrent requests at a 50-slot limit, once for each algorithm. Exactly 50 are allowed, and the window holds exactly 50 entries.
+- **Algorithm behaviour:**
+  - The token bucket: burst, then continuous refill, then `Retry-After` for a multi-token cost. A lowered capacity applies immediately.
+  - The sliding window: an exact quota with **no boundary burst**, and `Retry-After` set to when the oldest entry ages out.
+  - Mixed limits are all-or-nothing, and idle keys expire.
+- **Identity:**
+  - Valid, forged, expired and foreign-issuer tokens.
+  - Several tokens for one user share one allowance.
+  - Basic credentials are hashed.
+  - `X-Forwarded-For` is honoured only from trusted proxies.
+- **Over HTTP against a stub ledger:**
+  - Route policies (money, login quota, bulk).
+  - Role limits.
   - `429`s never reach the upstream.
-  - Each credential has its own bucket.
-  - Wrong-password guesses don't drain the real user's bucket.
-  - Rotating credentials or spoofing `X-Forwarded-For` still hits the per-IP limit.
-- With Redis unreachable, fail-open returns `200` without headers, and fail-closed returns `503` without touching the ledger.
+  - Credential rotation and `X-Forwarded-For` spoofing still hit the per-IP limit.
+- **Overrides:**
+  - A change spreads to another instance through pub/sub alone, and through polling alone when the message is lost.
+  - Admin API validation.
+  - The API is absent on the public port.
+- **Redis unreachable:** fail-open returns `200` without headers, fail-closed returns `503`, and the gateway still starts.
 
 ## Tests
 
@@ -209,6 +255,6 @@ cd frontend && npm test           # money, API error and session unit tests
 ### Gateway
 
 - [x] **Week 1:** Spring Cloud Gateway in front of the ledger, a multi-bucket Redis token bucket (atomic Lua, Redis clock), `429` with `Retry-After` and `RateLimit-*`, fail-open or fail-closed, a two-instance test, Compose and CI
-- [ ] **Week 2:** a sliding-window limiter, per-route and per-role policies (tighter on money-moving POSTs), runtime reload of limits
-- [ ] **Week 3:** a circuit breaker and timeouts in front of the ledger, JWT verified at the edge (bucket by verified subject), request IDs, access logs
+- [x] **Week 2:** sliding-window limiter (mixed with token buckets in one atomic script), per-route policies (login quota, money, bulk), role-specific limits from JWTs verified at the edge, a global cap, runtime overrides spread by Redis pub/sub
+- [ ] **Week 3:** a circuit breaker and timeouts in front of the ledger, rejecting invalid tokens at the edge, request IDs, access logs
 - [ ] **Week 4:** metrics (Micrometer and Prometheus), a live limiter page in the portal, a k6 load test

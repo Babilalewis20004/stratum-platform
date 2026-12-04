@@ -1,7 +1,8 @@
 package com.gateway.ratelimit;
 
-import com.gateway.ratelimit.RateLimitProperties.BucketRule;
-import com.gateway.ratelimit.TokenBucketRateLimiter.Bucket;
+import com.gateway.identity.Caller;
+import com.gateway.identity.CallerResolver;
+import com.gateway.ratelimit.MultiLimitRateLimiter.Limit;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -21,9 +22,13 @@ import reactor.core.publisher.Mono;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * Route filter {@code - RateLimit=<policy>}. It checks the request against every bucket in the
- * policy, then either forwards it with {@code RateLimit-*} headers, or answers {@code 429} with
- * {@code Retry-After} and an RFC 9457 problem body, without the request reaching the upstream.
+ * Route filter {@code - RateLimit=<policy>}. It checks the request against every limit in the
+ * policy that applies to the caller, then either forwards it with {@code RateLimit-*} headers,
+ * or answers {@code 429} with {@code Retry-After} and an RFC 9457 problem body, without the
+ * request reaching the upstream.
+ *
+ * <p>The policy's limits are looked up on every request, so runtime overrides
+ * ({@link PolicyStore}) take effect immediately.
  */
 @Component
 public class RateLimitGatewayFilterFactory extends AbstractGatewayFilterFactory<RateLimitGatewayFilterFactory.Config> {
@@ -31,20 +36,31 @@ public class RateLimitGatewayFilterFactory extends AbstractGatewayFilterFactory<
     public static final String LIMIT = "RateLimit-Limit";
     public static final String REMAINING = "RateLimit-Remaining";
     public static final String RESET = "RateLimit-Reset";
+    /**
+     * Which policy answered, useful when debugging why a call was limited. Not
+     * {@code RateLimit-Policy}: the IETF draft gives that name a different meaning.
+     */
+    public static final String POLICY = "Gateway-RateLimit-Policy";
 
     private static final Logger log = LoggerFactory.getLogger(RateLimitGatewayFilterFactory.class);
     private static final String PROBLEM_TYPE = "https://ledger.example/problems/";
 
-    private final TokenBucketRateLimiter limiter;
-    private final ClientKeyResolver keys;
+    /** Sentinels for "Redis couldn't answer" (compared by identity). */
+    private static final RateLimitDecision BYPASS = new RateLimitDecision(true, 0, 0, 0, 0);
+    private static final RateLimitDecision UNAVAILABLE = new RateLimitDecision(false, 0, 0, 0, 0);
+
+    private final MultiLimitRateLimiter limiter;
+    private final PolicyStore policies;
+    private final CallerResolver callers;
     private final RateLimitProperties props;
     private final JsonMapper json;
 
-    public RateLimitGatewayFilterFactory(
-            TokenBucketRateLimiter limiter, ClientKeyResolver keys, RateLimitProperties props, JsonMapper json) {
+    public RateLimitGatewayFilterFactory(MultiLimitRateLimiter limiter, PolicyStore policies, CallerResolver callers,
+            RateLimitProperties props, JsonMapper json) {
         super(Config.class);
         this.limiter = limiter;
-        this.keys = keys;
+        this.policies = policies;
+        this.callers = callers;
         this.props = props;
         this.json = json;
     }
@@ -69,19 +85,21 @@ public class RateLimitGatewayFilterFactory extends AbstractGatewayFilterFactory<
     @Override
     public GatewayFilter apply(Config config) {
         String policy = config.getPolicy();
-        List<BucketRule> rules = props.policy(policy); // fails fast at startup on a typo
+        if (!policies.exists(policy)) {
+            // Fails at startup on a typo in a route, not on the first request.
+            throw new IllegalArgumentException("Unknown rate-limit policy '" + policy + "'");
+        }
 
         return (exchange, chain) -> {
-            List<Bucket> buckets = new ArrayList<>(rules.size());
-            for (int i = 0; i < rules.size(); i++) {
-                BucketRule rule = rules.get(i);
-                String who = keys.resolve(rule.key(), exchange);
-                buckets.add(new Bucket(props.keyPrefix() + ":" + policy + ":" + i + ":" + who, rule));
+            Caller caller = callers.resolve(exchange);
+            List<Limit> limits = limitsFor(policy, caller);
+            if (limits.isEmpty()) {
+                return chain.filter(exchange); // no limit in this policy applies to this caller
             }
 
             // Only the limiter's own failures (Redis down or slow) are handled here; anything the
             // upstream does later in chain.filter() is outside this onErrorResume.
-            Mono<RateLimitDecision> check = limiter.tryConsume(buckets)
+            Mono<RateLimitDecision> check = limiter.tryConsume(limits)
                     .timeout(props.redisTimeout())
                     .onErrorResume(e -> {
                         log.warn("Rate limiter unavailable for policy '{}', failing {}: {}",
@@ -97,11 +115,11 @@ public class RateLimitGatewayFilterFactory extends AbstractGatewayFilterFactory<
                     return unavailable(exchange);
                 }
                 if (!d.allowed()) {
-                    return tooManyRequests(exchange, d);
+                    return tooManyRequests(exchange, policy, d);
                 }
                 // Set at commit time so nothing the upstream response does can drop them.
                 exchange.getResponse().beforeCommit(() -> {
-                    setRateLimitHeaders(exchange.getResponse().getHeaders(), d);
+                    setRateLimitHeaders(exchange.getResponse().getHeaders(), policy, d);
                     return Mono.empty();
                 });
                 return chain.filter(exchange);
@@ -109,21 +127,42 @@ public class RateLimitGatewayFilterFactory extends AbstractGatewayFilterFactory<
         };
     }
 
-    /** Sentinels for "Redis couldn't answer" (compared by identity). */
-    private static final RateLimitDecision BYPASS = new RateLimitDecision(true, 0, 0, 0, 0);
-    private static final RateLimitDecision UNAVAILABLE = new RateLimitDecision(false, 0, 0, 0, 0);
+    /**
+     * Redis keys are {@code <prefix>:b:<policy>:<index>:<algorithm>:<who>}. Keeping the
+     * algorithm in the key means an override that switches algorithm starts fresh, rather than
+     * reading a token-bucket hash as a sliding-window set.
+     */
+    private List<Limit> limitsFor(String policy, Caller caller) {
+        List<LimitRule> rules = policies.rules(policy);
+        List<Limit> limits = new ArrayList<>(rules.size());
+        for (int i = 0; i < rules.size(); i++) {
+            LimitRule rule = rules.get(i);
+            if (!rule.appliesTo(caller.roles())) {
+                continue;
+            }
+            String who = switch (rule.key()) {
+                case IP -> "ip:" + caller.ip();
+                case CLIENT -> caller.clientId();
+                case GLOBAL -> "global";
+            };
+            limits.add(new Limit(
+                    props.keyPrefix() + ":b:" + policy + ":" + i + ":" + rule.algorithm().code + ":" + who, rule));
+        }
+        return limits;
+    }
 
-    private static void setRateLimitHeaders(HttpHeaders headers, RateLimitDecision d) {
+    private static void setRateLimitHeaders(HttpHeaders headers, String policy, RateLimitDecision d) {
+        headers.set(POLICY, policy);
         headers.set(LIMIT, Long.toString(d.limit()));
         headers.set(REMAINING, Long.toString(d.remaining()));
         headers.set(RESET, Long.toString(ceilSeconds(d.resetMillis())));
     }
 
-    private Mono<Void> tooManyRequests(ServerWebExchange exchange, RateLimitDecision d) {
+    private Mono<Void> tooManyRequests(ServerWebExchange exchange, String policy, RateLimitDecision d) {
         long retryAfter = Math.max(1, ceilSeconds(d.retryAfterMillis()));
         ServerHttpResponse response = exchange.getResponse();
         response.setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
-        setRateLimitHeaders(response.getHeaders(), d);
+        setRateLimitHeaders(response.getHeaders(), policy, d);
         response.getHeaders().set(HttpHeaders.RETRY_AFTER, Long.toString(retryAfter));
         return writeProblem(exchange, HttpStatus.TOO_MANY_REQUESTS, "rate-limited", "Too many requests",
                 "Rate limit exceeded. Retry after " + retryAfter + " second" + (retryAfter == 1 ? "" : "s") + ".");

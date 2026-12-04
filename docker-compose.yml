@@ -47,12 +47,14 @@ services:
     environment:
       LEDGER_URI: http://app:8080
       REDIS_HOST: redis
+      # Same secret as the ledger: the gateway verifies its tokens to bucket by user and role.
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-0123456789abcdef}
       # The portal's nginx appends the caller's address to X-Forwarded-For. Trusting one hop
       # assumes that every client comes through nginx. Port 8000 is published for local curl only.
       TRUSTED_PROXIES: "1"
     ports:
       - "8000:8000"   # API through the gateway (rate limited)
-      - "8001:8001"   # gateway health: /actuator/health
+      - "8001:8001"   # gateway management: /actuator/health, /admin/ratelimits (never publish in production)
     depends_on:
       redis:
         condition: service_healthy

@@ -16,9 +16,33 @@ spring:
           httpclient:
             connect-timeout: 2000      # ms
             response-timeout: 15s
+          # More specific routes first (lower order wins); each picks a rate-limit policy.
           routes:
-            # The ledger's API: every call is rate limited.
+            - id: ledger-auth
+              order: 1
+              uri: ${gateway.ledger-uri}
+              predicates:
+                - Path=/api/v1/auth/token
+              filters:
+                - RateLimit=auth
+            - id: ledger-money
+              order: 1
+              uri: ${gateway.ledger-uri}
+              predicates:
+                - Method=POST
+                - Path=/api/v1/transfers,/api/v1/transactions/*/reversals
+              filters:
+                - RateLimit=money
+            - id: ledger-bulk
+              order: 1
+              uri: ${gateway.ledger-uri}
+              predicates:
+                - Method=POST
+                - Path=/api/v1/settlements/imports,/api/v1/reconciliation/runs
+              filters:
+                - RateLimit=bulk
             - id: ledger-api
+              order: 10
               uri: ${gateway.ledger-uri}
               predicates:
                 - Path=/api/**
@@ -26,12 +50,13 @@ spring:
                 - RateLimit=default
             # API docs pass through unlimited.
             - id: ledger-docs
+              order: 10
               uri: ${gateway.ledger-uri}
               predicates:
                 - Path=/swagger-ui.html,/swagger-ui/**,/v3/api-docs,/v3/api-docs/**
 
-# The gateway's own health and metrics are on a separate port, so they can't collide with
-# (or be confused for) the ledger's, and needn't be exposed publicly.
+# The gateway's own health and admin endpoints are on a separate port, which must never be
+# exposed publicly: /admin/ratelimits there can change limits.
 management:
   server:
     port: ${MANAGEMENT_PORT:8001}
@@ -45,17 +70,39 @@ management:
 
 gateway:
   ledger-uri: ${LEDGER_URI:http://localhost:8080}
+  jwt:
+    # Must equal the ledger's JWT_SECRET: the gateway verifies the ledger's tokens.
+    secret: ${JWT_SECRET:dev-only-secret-change-me-0123456789abcdef}
+    issuer: ledger
   rate-limit:
     key-prefix: rl
     fail-open: true
     redis-timeout: 250ms
+    config-poll: 10s
     trusted-proxies: ${TRUSTED_PROXIES:0}
+    # A request must pass every limit that applies to it. Token bucket: capacity = burst,
+    # refill = sustained rate. Sliding window: at most capacity in any window.
+    # client = verified JWT subject, else a hash of the credentials, else the address.
+    # roles: the limit applies only to those roles (UNVERIFIED = no verified token).
     policies:
-      # A request must pass every bucket. Capacity is the burst; refill is the sustained rate.
+      # Getting a token costs the ledger a bcrypt check per try: a strict quota on attempts.
+      auth:
+        - { key: ip,     algorithm: sliding-window, capacity: 20, window: 1m }
+        - { key: client, algorithm: sliding-window, capacity: 5,  window: 1m }
+      # Postings lock account rows: per-caller limits, plus a global cap on total posting load.
+      money:
+        - { key: ip,     algorithm: token-bucket,   capacity: 60, refill-per-second: 10 }
+        - { key: client, algorithm: token-bucket,   capacity: 10, refill-per-second: 2 }
+        - { key: client, algorithm: sliding-window, capacity: 300, window: 1m }
+        - { key: global, algorithm: token-bucket,   capacity: 200, refill-per-second: 100 }
+      # CSV imports and matching runs scan whole tables: a few a minute per caller.
+      bulk:
+        - { key: ip,     algorithm: token-bucket,   capacity: 60, refill-per-second: 10 }
+        - { key: client, algorithm: sliding-window, capacity: 6,  window: 1m }
+        - { key: global, algorithm: sliding-window, capacity: 30, window: 1m }
+      # Everything else (reads, account creation, settlement decisions).
       default:
-        - key: ip           # all traffic from one address, including made-up credentials
-          capacity: 120
-          refill-per-second: 20
-        - key: client       # one set of credentials (anonymous requests fall back to IP)
-          capacity: 30
-          refill-per-second: 5
+        - { key: ip,     algorithm: token-bucket, capacity: 120, refill-per-second: 20 }
+        - { key: client, algorithm: token-bucket, capacity: 30,  refill-per-second: 5, roles: [UNVERIFIED, OPERATOR, RECONCILER] }
+        # Auditors page through history in bulk.
+        - { key: client, algorithm: token-bucket, capacity: 60,  refill-per-second: 10, roles: [AUDITOR] }
