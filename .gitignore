@@ -1,0 +1,20 @@
+# Build output
+backend/build/
+backend/.gradle/
+**/node_modules/
+**/dist/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.swp
+
+# Secrets / local env
+.env
+.env.*
+*.pem
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,51 @@
+package com.ledger.common;
+
+import com.ledger.common.LedgerExceptions.InsufficientFundsException;
+import com.ledger.common.LedgerExceptions.LedgerRuleException;
+import com.ledger.common.LedgerExceptions.NotFoundException;
+import java.net.URI;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
+
+/**
+ * Maps domain exceptions to RFC 9457 problem details. Bean-validation errors (400) are
+ * handled by the inherited {@link ResponseEntityExceptionHandler} methods.
+ */
+@RestControllerAdvice
+public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
+
+    private static final String TYPE_BASE = "https://ledger.example/problems/";
+
+    @ExceptionHandler(NotFoundException.class)
+    ProblemDetail notFound(NotFoundException ex) {
+        return problem(HttpStatus.NOT_FOUND, "not-found", "Resource not found", ex.getMessage());
+    }
+
+    @ExceptionHandler(InsufficientFundsException.class)
+    ProblemDetail insufficientFunds(InsufficientFundsException ex) {
+        return problem(HttpStatus.UNPROCESSABLE_CONTENT, "insufficient-funds", "Insufficient funds", ex.getMessage());
+    }
+
+    @ExceptionHandler(LedgerRuleException.class)
+    ProblemDetail ledgerRule(LedgerRuleException ex) {
+        return problem(HttpStatus.UNPROCESSABLE_CONTENT, "ledger-rule-violation", "Ledger rule violated", ex.getMessage());
+    }
+
+    @ExceptionHandler(DataIntegrityViolationException.class)
+    ProblemDetail integrity(DataIntegrityViolationException ex) {
+        // Don't leak SQL details; the database invariants are the last line of defence.
+        return problem(HttpStatus.CONFLICT, "integrity-violation", "Data integrity violation",
+                "The request violated a database integrity constraint.");
+    }
+
+    private static ProblemDetail problem(HttpStatus status, String type, String title, String detail) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(status, detail);
+        pd.setType(URI.create(TYPE_BASE + type));
+        pd.setTitle(title);
+        return pd;
+    }
+}
