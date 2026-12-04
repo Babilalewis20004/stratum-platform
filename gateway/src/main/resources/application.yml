@@ -15,45 +15,89 @@ spring:
         webflux:
           httpclient:
             connect-timeout: 2000      # ms
-            response-timeout: 15s
-          # More specific routes first (lower order wins); each picks a rate-limit policy.
+            response-timeout: 15s      # fallback; every route below sets its own
+          # More specific routes first (lower order wins). On every ledger route the filters run
+          # in this order:
+          #   1. RateLimit: refused requests never reach the breaker, so a flood of 429s can't
+          #      dilute the failure rate and hide a failing ledger.
+          #   2. CircuitBreaker "ledger": one breaker for the upstream. Failures are timeouts,
+          #      connection errors and 502/503/504. A ledger 500 is passed through untouched:
+          #      it's an application bug on one endpoint, not an outage.
+          #   3. Retry (reads only): retried only when the connection itself failed, i.e. the
+          #      request certainly never reached the ledger.
           routes:
             - id: ledger-auth
               order: 1
               uri: ${gateway.ledger-uri}
               predicates:
                 - Path=/api/v1/auth/token
+              metadata:
+                response-timeout: ${gateway.upstream.timeouts.auth:5000}     # ms; includes a bcrypt check
               filters:
                 - RateLimit=auth
+                - &ledger-breaker
+                  name: CircuitBreaker
+                  args:
+                    name: ledger
+                    fallbackUri: forward:/fallback/ledger
+                    statusCodes: [ "502", "503", "504" ]
             - id: ledger-money
               order: 1
               uri: ${gateway.ledger-uri}
               predicates:
                 - Method=POST
                 - Path=/api/v1/transfers,/api/v1/transactions/*/reversals
+              metadata:
+                # A timeout here is recoverable: the client retries with its Idempotency-Key.
+                response-timeout: ${gateway.upstream.timeouts.money:10000}
               filters:
                 - RateLimit=money
+                - *ledger-breaker
             - id: ledger-bulk
               order: 1
               uri: ${gateway.ledger-uri}
               predicates:
                 - Method=POST
                 - Path=/api/v1/settlements/imports,/api/v1/reconciliation/runs
+              metadata:
+                response-timeout: ${gateway.upstream.timeouts.bulk:60000}   # CSV import + matching
               filters:
                 - RateLimit=bulk
+                - *ledger-breaker
             - id: ledger-api
               order: 10
               uri: ${gateway.ledger-uri}
               predicates:
                 - Path=/api/**
+              metadata:
+                response-timeout: ${gateway.upstream.timeouts.default:5000}
               filters:
                 - RateLimit=default
+                - *ledger-breaker
+                - &read-retry
+                  name: Retry
+                  args:
+                    retries: 2
+                    methods: GET
+                    series: []
+                    statuses: []
+                    exceptions: java.net.ConnectException
+                    backoff:
+                      firstBackoff: 50ms
+                      maxBackoff: 200ms
+                      factor: 2
+                      basedOnPreviousValue: false
             # API docs pass through unlimited.
             - id: ledger-docs
               order: 10
               uri: ${gateway.ledger-uri}
               predicates:
                 - Path=/swagger-ui.html,/swagger-ui/**,/v3/api-docs,/v3/api-docs/**
+              metadata:
+                response-timeout: ${gateway.upstream.timeouts.default:5000}
+              filters:
+                - *ledger-breaker
+                - *read-retry
 
 # The gateway's own health and admin endpoints are on a separate port, which must never be
 # exposed publicly: /admin/ratelimits there can change limits.
@@ -74,6 +118,15 @@ gateway:
     # Must equal the ledger's JWT_SECRET: the gateway verifies the ledger's tokens.
     secret: ${JWT_SECRET:dev-only-secret-change-me-0123456789abcdef}
     issuer: ledger
+    reject-invalid: true       # 401 at the edge for a forged or expired Bearer token
+  upstream:
+    circuit-breaker:
+      sliding-window: 20       # judge the last 20 calls
+      minimum-calls: 10        # ...once there are at least 10
+      failure-rate-percent: 50 # open at 50% failures
+      open-for: 10s            # then refuse at once for 10 s
+      half-open-calls: 3       # before letting 3 trial calls through
+      time-limit: 70s          # backstop above the longest route timeout
   rate-limit:
     key-prefix: rl
     fail-open: true

@@ -35,7 +35,8 @@ import org.springframework.web.server.ServerWebExchange;
  * invalid, expired or foreign token) is bucketed by a hash of the {@code Authorization} header,
  * never by the name inside it. Otherwise {@code Basic operator:wrong} could drain the real
  * operator's allowance. Such callers get the role {@value Caller#UNVERIFIED}, so claiming a role
- * in a forged token earns nothing. The gateway still forwards them, and the ledger answers 401.
+ * in a forged token earns nothing. Basic credentials are forwarded for the ledger to check; an
+ * invalid Bearer token is refused at the edge ({@link EdgeAuthenticationFilter}).
  *
  * <p><b>Addresses</b> come from the TCP peer, or, behind {@code trustedProxies} reverse
  * proxies, from the {@code X-Forwarded-For} entry the outermost trusted proxy appended. Entries
@@ -83,21 +84,22 @@ public class CallerResolver {
         String ip = clientAddress(exchange);
         String auth = exchange.getRequest().getHeaders().getFirst(HttpHeaders.AUTHORIZATION);
         if (auth == null || auth.isBlank()) {
-            return new Caller(null, UNVERIFIED_ROLES, "ip:" + ip, ip);
+            return new Caller(null, UNVERIFIED_ROLES, "ip:" + ip, ip, false);
         }
         auth = auth.strip();
-        if (auth.regionMatches(true, 0, "Bearer ", 0, 7)) {
+        boolean bearer = auth.regionMatches(true, 0, "Bearer ", 0, 7);
+        if (bearer) {
             try {
                 Jwt token = jwt.decode(auth.substring(7).strip());
                 String subject = token.getSubject();
                 if (subject != null && !subject.isBlank()) {
-                    return new Caller(subject, roles(token), "sub:" + subject, ip);
+                    return new Caller(subject, roles(token), "sub:" + subject, ip, false);
                 }
             } catch (JwtException | IllegalArgumentException invalid) {
-                // fall through: treated like any other unverifiable credential
+                // fall through: an invalid token
             }
         }
-        return new Caller(null, UNVERIFIED_ROLES, "cred:" + digest(auth), ip);
+        return new Caller(null, UNVERIFIED_ROLES, "cred:" + digest(auth), ip, bearer);
     }
 
     private static Set<String> roles(Jwt token) {

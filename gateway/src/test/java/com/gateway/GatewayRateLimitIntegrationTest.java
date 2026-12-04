@@ -194,17 +194,27 @@ class GatewayRateLimitIntegrationTest {
         }
 
         @Test
-        void aForgedTokenClaimingAuditorIsTreatedAsUnverified() throws Exception {
-            String forged = TestTokens.signedWith("an-attacker-s-own-secret-0123456789abcdef", "aud", "AUDITOR");
-            HttpResponse<String> res = get("/api/v1/accounts", bearer(forged));
-            assertThat(res.statusCode()).as("forwarded: the ledger will answer 401").isEqualTo(200);
-            assertThat(res.headers().firstValue("RateLimit-Limit")).hasValue("3");
+        void forgedExpiredOrForeignTokensAreRefusedAtTheEdgeAtNoCost() throws Exception {
+            for (String token : new String[] {
+                    TestTokens.signedWith("an-attacker-s-own-secret-0123456789abcdef", "aud", "AUDITOR"),
+                    TestTokens.expired("aud", "AUDITOR"),
+                    TestTokens.fromIssuer("someone-else", "aud", "AUDITOR"),
+                    "garbage"}) {
+                HttpResponse<String> res = get("/api/v1/accounts", bearer(token));
+                assertThat(res.statusCode()).isEqualTo(401);
+                // Same as the ledger's own 401, so the portal treats both alike; Bearer, never Basic.
+                assertThat(res.headers().firstValue("WWW-Authenticate")).hasValue("Bearer realm=\"ledger\", error=\"invalid_token\"");
+                assertThat(res.body()).contains("\"type\":\"https://ledger.example/problems/unauthorized\"");
+                assertThat(res.headers().firstValue("RateLimit-Limit")).as("not rate limited: refused first").isEmpty();
+            }
+            assertThat(ledger.hits()).isZero();
+            assertThat(redis.keys("rl:b:*").collectList().block()).as("no Redis work for a bad token").isEmpty();
         }
 
         @Test
-        void anExpiredTokenIsTreatedAsUnverified() throws Exception {
-            HttpResponse<String> res = get("/api/v1/accounts", bearer(TestTokens.expired("aud", "AUDITOR")));
-            assertThat(res.headers().firstValue("RateLimit-Limit")).hasValue("3");
+        void basicCredentialsAreStillForwardedForTheLedgerToCheck() throws Exception {
+            assertThat(get("/api/v1/accounts", "Basic " + b64("operator:wrong")).statusCode()).isEqualTo(200);
+            assertThat(ledger.hits()).isEqualTo(1);
         }
     }
 

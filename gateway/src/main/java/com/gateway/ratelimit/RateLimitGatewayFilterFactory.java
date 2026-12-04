@@ -3,23 +3,19 @@ package com.gateway.ratelimit;
 import com.gateway.identity.Caller;
 import com.gateway.identity.CallerResolver;
 import com.gateway.ratelimit.MultiLimitRateLimiter.Limit;
-import java.nio.charset.StandardCharsets;
+import com.gateway.web.Problems;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.cloud.gateway.filter.GatewayFilter;
 import org.springframework.cloud.gateway.filter.factory.AbstractGatewayFilterFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
 import org.springframework.http.server.reactive.ServerHttpResponse;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
-import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Route filter {@code - RateLimit=<policy>}. It checks the request against every limit in the
@@ -43,7 +39,8 @@ public class RateLimitGatewayFilterFactory extends AbstractGatewayFilterFactory<
     public static final String POLICY = "Gateway-RateLimit-Policy";
 
     private static final Logger log = LoggerFactory.getLogger(RateLimitGatewayFilterFactory.class);
-    private static final String PROBLEM_TYPE = "https://ledger.example/problems/";
+    /** Exchange attribute "<policy>:<outcome>" for the access log; outcome is allowed, limited, bypassed or unavailable. */
+    public static final String OUTCOME_ATTRIBUTE = RateLimitGatewayFilterFactory.class.getName() + ".outcome";
 
     /** Sentinels for "Redis couldn't answer" (compared by identity). */
     private static final RateLimitDecision BYPASS = new RateLimitDecision(true, 0, 0, 0, 0);
@@ -53,16 +50,16 @@ public class RateLimitGatewayFilterFactory extends AbstractGatewayFilterFactory<
     private final PolicyStore policies;
     private final CallerResolver callers;
     private final RateLimitProperties props;
-    private final JsonMapper json;
+    private final Problems problems;
 
     public RateLimitGatewayFilterFactory(MultiLimitRateLimiter limiter, PolicyStore policies, CallerResolver callers,
-            RateLimitProperties props, JsonMapper json) {
+            RateLimitProperties props, Problems problems) {
         super(Config.class);
         this.limiter = limiter;
         this.policies = policies;
         this.callers = callers;
         this.props = props;
-        this.json = json;
+        this.problems = problems;
     }
 
     public static class Config {
@@ -108,6 +105,8 @@ public class RateLimitGatewayFilterFactory extends AbstractGatewayFilterFactory<
                     });
 
             return check.flatMap(d -> {
+                String outcome = d == BYPASS ? "bypassed" : d == UNAVAILABLE ? "unavailable" : d.allowed() ? "allowed" : "limited";
+                exchange.getAttributes().put(OUTCOME_ATTRIBUTE, policy + ":" + outcome);
                 if (d == BYPASS) {
                     return chain.filter(exchange); // degraded: unlimited, no headers
                 }
@@ -161,33 +160,16 @@ public class RateLimitGatewayFilterFactory extends AbstractGatewayFilterFactory<
     private Mono<Void> tooManyRequests(ServerWebExchange exchange, String policy, RateLimitDecision d) {
         long retryAfter = Math.max(1, ceilSeconds(d.retryAfterMillis()));
         ServerHttpResponse response = exchange.getResponse();
-        response.setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
         setRateLimitHeaders(response.getHeaders(), policy, d);
         response.getHeaders().set(HttpHeaders.RETRY_AFTER, Long.toString(retryAfter));
-        return writeProblem(exchange, HttpStatus.TOO_MANY_REQUESTS, "rate-limited", "Too many requests",
+        return problems.write(exchange, HttpStatus.TOO_MANY_REQUESTS, "rate-limited", "Too many requests",
                 "Rate limit exceeded. Retry after " + retryAfter + " second" + (retryAfter == 1 ? "" : "s") + ".");
     }
 
     private Mono<Void> unavailable(ServerWebExchange exchange) {
-        exchange.getResponse().setStatusCode(HttpStatus.SERVICE_UNAVAILABLE);
         exchange.getResponse().getHeaders().set(HttpHeaders.RETRY_AFTER, "1");
-        return writeProblem(exchange, HttpStatus.SERVICE_UNAVAILABLE, "rate-limiter-unavailable",
+        return problems.write(exchange, HttpStatus.SERVICE_UNAVAILABLE, "rate-limiter-unavailable",
                 "Service unavailable", "Rate limiting is temporarily unavailable. Try again shortly.");
-    }
-
-    private Mono<Void> writeProblem(ServerWebExchange exchange, HttpStatus status, String type, String title, String detail) {
-        Map<String, Object> problem = new LinkedHashMap<>();
-        problem.put("type", PROBLEM_TYPE + type);
-        problem.put("title", title);
-        problem.put("status", status.value());
-        problem.put("detail", detail);
-        problem.put("instance", exchange.getRequest().getPath().value());
-        byte[] body = json.writeValueAsString(problem).getBytes(StandardCharsets.UTF_8);
-
-        ServerHttpResponse response = exchange.getResponse();
-        response.getHeaders().setContentType(MediaType.APPLICATION_PROBLEM_JSON);
-        response.getHeaders().setContentLength(body.length);
-        return response.writeWith(Mono.just(response.bufferFactory().wrap(body)));
     }
 
     private static long ceilSeconds(long millis) {

@@ -4,6 +4,7 @@ import static com.ledger.security.Roles.AUDITOR;
 import static com.ledger.security.Roles.OPERATOR;
 import static com.ledger.security.Roles.RECONCILER;
 
+import com.ledger.common.RequestIdFilter;
 import com.ledger.security.TokenService;
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
 import jakarta.servlet.http.HttpServletRequest;
@@ -76,9 +77,12 @@ public class SecurityConfig {
         response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
         response.setHeader("WWW-Authenticate", "Bearer realm=\"ledger\"");
         response.setContentType("application/problem+json");
+        // Safe to interpolate: RequestIdFilter only admits [A-Za-z0-9._:-].
+        String requestId = RequestIdFilter.current();
         response.getWriter().write("""
                 {"type":"https://ledger.example/problems/unauthorized","title":"Unauthorized","status":401,\
-                "detail":"Valid credentials are required."}""");
+                "detail":"Valid credentials are required."%s}""".formatted(
+                requestId == null ? "" : ",\"requestId\":\"" + requestId + "\""));
     }
 
     @Bean

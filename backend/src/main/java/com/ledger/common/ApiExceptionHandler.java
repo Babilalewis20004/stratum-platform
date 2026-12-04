@@ -77,6 +77,10 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         ProblemDetail pd = ProblemDetail.forStatusAndDetail(status, detail);
         pd.setType(URI.create(TYPE_BASE + type));
         pd.setTitle(title);
+        String requestId = RequestIdFilter.current();
+        if (requestId != null) {
+            pd.setProperty("requestId", requestId); // quote it to support; it finds every log line
+        }
         return pd;
     }
 }

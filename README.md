@@ -156,11 +156,10 @@ Each route picks a policy, and a request must pass **every** limit in it that ap
 ### Who the caller is
 
 - **Bearer tokens are verified at the edge**, using the ledger's HS256 secret and issuer. A valid token buckets the caller by its **subject**, so logging in again for a fresh token doesn't reset anyone's allowance. Its `roles` select role-specific limits.
-- **Anything the gateway can't verify** is the pseudo-role `UNVERIFIED` and is bucketed by a **hash of the `Authorization` header**, never by the name in it. That covers HTTP Basic (only the ledger can check passwords) and forged, expired or foreign tokens.
-  - Claiming `AUDITOR` in a forged token earns nothing.
+- **An invalid Bearer token (forged, expired, wrong issuer, malformed) is refused at the edge with `401`** before rate limiting, so it costs one HMAC check and no Redis or ledger work. The response matches the ledger's own 401 (`WWW-Authenticate: Bearer`, the same problem type), so the portal handles both the same way and signs the user out.
+- **HTTP Basic** is forwarded, since only the ledger can check passwords. Until then it is the pseudo-role `UNVERIFIED`, bucketed by a **hash of the `Authorization` header**, never by the name in it:
   - `Basic operator:wrong` can't drain the real operator's bucket.
   - Inventing new credentials does get a fresh per-client bucket, which is why every policy also has a per-IP limit.
-  - The gateway still forwards these requests, and the ledger answers 401.
 - **`X-Forwarded-For` is trusted only as far as configured** (`TRUSTED_PROXIES`, 1 behind the portal's nginx). The gateway reads the entry appended by the outermost trusted proxy; anything further left is client-supplied and ignored. The gateway must therefore only be reachable through that proxy (port 8000 is published for local use only).
 
 ### How the limiter works ([`rate_limit.lua`](gateway/src/main/resources/scripts/rate_limit.lua))
@@ -188,7 +187,43 @@ curl -X DELETE localhost:8001/admin/ratelimits/money       # back to the default
 - **Audit:** every change, and every rejected change, is logged.
 - **Private by construction:** the API exists **only on the management port**, and a test checks it's `404` on the public one. It is registered in the management child context and excluded from component scanning, so merging the two ports would remove the API rather than expose it. **Never publish port 8001 outside development.**
 
-### Tests (58, real Redis via Testcontainers)
+### When the ledger is slow or failing
+
+Each ledger route runs three filters, in this order:
+
+1. **Rate limit.** Refused requests never reach the circuit breaker. A flood of `429`s counted as successes would dilute the failure rate and hide a failing ledger, and a test proves they don't count.
+2. **Circuit breaker** (Resilience4j), **one for the ledger** shared by every route, because it tracks the health of the upstream:
+   - **What counts as a failure:** timeouts, connection errors and `502`/`503`/`504`. A ledger **`500` is passed through untouched** and doesn't count: it's an application bug on one endpoint, and it must not take every route down with it.
+   - **When it opens:** at 50% failures over the last 20 calls (once there are at least 10). While open, requests are answered at once for 10 s, so the ledger isn't buried while it recovers. Then 3 trial calls decide whether it closes again.
+   - **Logging:** state changes are logged.
+3. **Retry, for GETs only, and only on connection failures**, where the request certainly never reached the ledger. A `503` or a timeout is never retried.
+
+**Timeouts per route:** login 5 s (it includes a bcrypt check), reads 5 s, money 10 s, imports and matching runs 60 s.
+
+**Every failure is explained in problem JSON:**
+
+| Situation | Response |
+|---|---|
+| Circuit open | `503 upstream-unavailable`, `Retry-After: 10` |
+| Ledger too slow | `504 upstream-timeout`. For a POST: *"The request may still have been applied: retry with the same Idempotency-Key, which makes a retry safe."* The ledger's idempotency keys are what make a gateway timeout recoverable for money |
+| Ledger unreachable, or answered `502`/`503`/`504` | `503 upstream-unavailable` |
+
+### Request IDs and access logs
+
+- **Assigning the ID:** every request gets an `X-Request-Id`. A well-formed one from the caller (`[A-Za-z0-9._:-]{1,64}`) is kept so a client's trace ID carries through. Anything else is replaced, so a newline can't forge a log line.
+- **Where the ID goes:**
+  - The gateway forwards it.
+  - The ledger puts it in **every log line** for that request (MDC plus `logging.pattern.correlation`) and in **every problem body**.
+  - It comes back on every response, including the gateway's own `401`/`429`/`503`/`504`.
+  - The portal shows it under each error as *Reference*, so a user can quote it to support.
+- **The gateway's access log:** one line per request on the `gateway.access` logger, written however the request ended. A request the client abandoned is logged as `499`. Query strings and credentials are never logged:
+
+```
+requestId=6f1c… method=POST path=/api/v1/transfers status=504 durationMs=10003 route=ledger-money
+  client=sub:operator ip=172.19.0.1 ratelimit=money:allowed upstream=timeout
+```
+
+### Tests (70, real Redis via Testcontainers)
 
 - **Two gateway instances** (separate connection pools) fire 400 concurrent requests at a 50-slot limit, once for each algorithm. Exactly 50 are allowed, and the window holds exactly 50 entries.
 - **Algorithm behaviour:**
@@ -210,6 +245,18 @@ curl -X DELETE localhost:8001/admin/ratelimits/money       # back to the default
   - Admin API validation.
   - The API is absent on the public port.
 - **Redis unreachable:** fail-open returns `200` without headers, fail-closed returns `503`, and the gateway still starts.
+- **Upstream** (with a stub ledger that can be made slow or failing):
+  - Timeouts give `504`, with idempotent-retry advice on a POST.
+  - A ledger `500` passes through and never trips the breaker.
+  - Repeated `503`s open the circuit. While open, the ledger receives nothing. It recovers through half-open.
+  - `429`s are never counted by the breaker.
+  - An unreachable ledger gives `503`.
+  - The fallback can't be called directly.
+- **Edge authentication:** forged, expired, foreign and garbage tokens get `401` with no ledger call and no Redis key. Basic credentials are still forwarded.
+- **Request IDs and access log:**
+  - The ID is generated, kept or replaced, forwarded, and not duplicated by the ledger's echo.
+  - It appears in gateway error bodies.
+  - Each request gets exactly one access-log line, with the original path even after a fallback, and nothing from the query string or the token.
 
 ## Tests
 
@@ -256,5 +303,5 @@ cd frontend && npm test           # money, API error and session unit tests
 
 - [x] **Week 1:** Spring Cloud Gateway in front of the ledger, a multi-bucket Redis token bucket (atomic Lua, Redis clock), `429` with `Retry-After` and `RateLimit-*`, fail-open or fail-closed, a two-instance test, Compose and CI
 - [x] **Week 2:** sliding-window limiter (mixed with token buckets in one atomic script), per-route policies (login quota, money, bulk), role-specific limits from JWTs verified at the edge, a global cap, runtime overrides spread by Redis pub/sub
-- [ ] **Week 3:** a circuit breaker and timeouts in front of the ledger, rejecting invalid tokens at the edge, request IDs, access logs
+- [x] **Week 3:** a circuit breaker (after rate limiting, counting only real outages) with per-route timeouts and explained fallbacks, GET retry on connection failure, invalid tokens refused at the edge, end-to-end request IDs (gateway, ledger logs, problem bodies, portal), structured access log
 - [ ] **Week 4:** metrics (Micrometer and Prometheus), a live limiter page in the portal, a k6 load test

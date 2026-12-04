@@ -92,6 +92,7 @@ export function ErrorNotice({ error, title }: { error: unknown; title?: string }
   if (!error) return null;
   let heading = title ?? "Something went wrong";
   let detail = error instanceof Error ? error.message : String(error);
+  const reference = error instanceof ApiError ? error.requestId : undefined;
   if (error instanceof ApiError) {
     heading = title ?? error.title;
     detail = error.detail ?? `The server returned HTTP ${error.status}.`;
@@ -104,6 +105,11 @@ export function ErrorNotice({ error, title }: { error: unknown; title?: string }
     <div className="notice error" role="alert">
       <strong>{heading}</strong>
       <span>{detail}</span>
+      {reference && (
+        <small className="reference">
+          Reference <code>{reference}</code>
+        </small>
+      )}
     </div>
   );
 }

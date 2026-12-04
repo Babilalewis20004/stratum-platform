@@ -148,6 +148,8 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .notice strong { font-weight: 600; }
 .notice.error { background: var(--danger-soft); border-color: #f5c2bd; color: #7a1a12; }
 .notice.info { background: var(--accent-soft); border-color: #b5e3dc; color: #0b4a44; }
+.notice .reference { opacity: 0.75; font-size: 12px; }
+.notice .reference code { font-size: 11.5px; user-select: all; }
 .notice.warning { background: var(--warning-soft); border-color: #f4d6a6; color: #6b3f00; }
 .empty { padding: 36px 20px; text-align: center; color: var(--muted); }
 .loading { padding: 28px; color: var(--muted); text-align: center; }

@@ -11,8 +11,13 @@ export class ApiError extends Error {
   readonly title: string;
   readonly detail: string | undefined;
   readonly type: string | undefined;
+  /**
+   * The request's ID, to quote to support: it finds the matching gateway access-log line and
+   * ledger log lines. From the problem body, else the X-Request-Id response header.
+   */
+  readonly requestId: string | undefined;
 
-  constructor(status: number, body: unknown) {
+  constructor(status: number, body: unknown, headerRequestId?: string | null) {
     const problem = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
     const title = typeof problem.title === "string" ? problem.title : `HTTP ${status}`;
     const detail = typeof problem.detail === "string" ? problem.detail : undefined;
@@ -22,6 +27,7 @@ export class ApiError extends Error {
     this.title = title;
     this.detail = detail;
     this.type = typeof problem.type === "string" ? problem.type : undefined;
+    this.requestId = typeof problem.requestId === "string" ? problem.requestId : (headerRequestId ?? undefined);
   }
 
   /** The last path segment of the problem type, e.g. "insufficient-funds". */
@@ -52,7 +58,7 @@ api.use(authMiddleware);
 /** Returns the typed body of a successful call, or throws {@link ApiError}. */
 export function unwrap<T>(result: { data?: T; error?: unknown; response: Response }): T {
   if (result.error !== undefined || !result.response.ok) {
-    throw new ApiError(result.response.status, result.error);
+    throw new ApiError(result.response.status, result.error, result.response.headers.get("X-Request-Id"));
   }
   return result.data as T;
 }

@@ -16,7 +16,7 @@ class CallerResolverTest {
 
     static CallerResolver resolver(int trustedProxies) {
         var limits = new RateLimitProperties("rl", true, Duration.ofMillis(250), trustedProxies, Duration.ofSeconds(10), Map.of());
-        return new CallerResolver(limits, new JwtProperties(TestTokens.SECRET, "ledger"));
+        return new CallerResolver(limits, new JwtProperties(TestTokens.SECRET, "ledger", true));
     }
 
     static Caller resolve(String authorization) {
@@ -59,6 +59,7 @@ class CallerResolverTest {
                 "not.a.jwt"}) {
             Caller c = resolve("Bearer " + token);
             assertThat(c.verified()).as(token).isFalse();
+            assertThat(c.invalidToken()).as("refused at the edge").isTrue();
             assertThat(c.roles()).as("a claimed role earns nothing").containsExactly(Caller.UNVERIFIED);
             assertThat(c.clientId()).startsWith("cred:");
         }
@@ -74,6 +75,7 @@ class CallerResolverTest {
         Caller real = resolve("Basic b3BlcmF0b3I6b3BlcmF0b3I=");   // operator:operator
         Caller guess = resolve("Basic b3BlcmF0b3I6d3Jvbmc=");      // operator:wrong
         assertThat(real.verified()).isFalse();
+        assertThat(real.invalidToken()).as("Basic is for the ledger to judge").isFalse();
         assertThat(real.clientId()).startsWith("cred:").doesNotContain("operator");
         assertThat(real.clientId()).isNotEqualTo(guess.clientId());
     }
@@ -99,7 +101,7 @@ class CallerResolverTest {
     @Test
     void refusesToStartWithAShortSecret() {
         var limits = new RateLimitProperties("rl", true, Duration.ofMillis(250), 0, Duration.ofSeconds(10), Map.of());
-        assertThatThrownBy(() -> new CallerResolver(limits, new JwtProperties("short", "ledger")))
+        assertThatThrownBy(() -> new CallerResolver(limits, new JwtProperties("short", "ledger", true)))
                 .hasMessageContaining("32 bytes");
     }
 }

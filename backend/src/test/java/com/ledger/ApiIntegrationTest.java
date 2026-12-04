@@ -153,6 +153,28 @@ class ApiIntegrationTest {
     }
 
     @Test
+    void requestIdsAreKeptOrGeneratedEchoedAndQuotedInProblems() throws Exception {
+        HttpResponse<String> generated = get("/api/v1/accounts/00000000-0000-0000-0000-000000000000", AUDITOR);
+        String id = generated.headers().firstValue("X-Request-Id").orElseThrow();
+        assertThat(id).matches("[0-9a-f-]{36}");
+        assertThat(generated.body()).contains("\"requestId\":\"" + id + "\"");
+
+        HttpRequest.Builder fromGateway = HttpRequest.newBuilder(uri("/api/v1/accounts/00000000-0000-0000-0000-000000000000"))
+                .header("Authorization", AUDITOR).header("X-Request-Id", "gw-trace.7");
+        HttpResponse<String> kept = http.send(fromGateway.build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(kept.headers().firstValue("X-Request-Id")).hasValue("gw-trace.7");
+        assertThat(kept.body()).contains("\"requestId\":\"gw-trace.7\"");
+
+        HttpRequest.Builder forged = HttpRequest.newBuilder(uri("/api/v1/accounts"))
+                .header("X-Request-Id", "\"},\"injected\":\"x");
+        HttpResponse<String> unauthorized = http.send(forged.build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(unauthorized.statusCode()).isEqualTo(401);
+        String replaced = unauthorized.headers().firstValue("X-Request-Id").orElseThrow();
+        assertThat(replaced).matches("[0-9a-f-]{36}");
+        assertThat(unauthorized.body()).contains("\"requestId\":\"" + replaced + "\"").doesNotContain("injected");
+    }
+
+    @Test
     void securityRules() throws Exception {
         assertThat(get("/api/v1/accounts/00000000-0000-0000-0000-000000000000", null).statusCode()).isEqualTo(401);
         assertThat(post("/api/v1/accounts", AUDITOR,
