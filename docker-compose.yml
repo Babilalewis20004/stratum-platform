@@ -30,12 +30,41 @@ services:
       postgres:
         condition: service_healthy
 
+  redis:
+    image: redis:7-alpine
+    # Rate-limit buckets are short-lived and rebuild themselves, so no persistence is needed.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  gateway:
+    build: ./gateway
+    environment:
+      LEDGER_URI: http://app:8080
+      REDIS_HOST: redis
+      # The portal's nginx appends the caller's address to X-Forwarded-For. Trusting one hop
+      # assumes that every client comes through nginx. Port 8000 is published for local curl only.
+      TRUSTED_PROXIES: "1"
+    ports:
+      - "8000:8000"   # API through the gateway (rate limited)
+      - "8001:8001"   # gateway health: /actuator/health
+    depends_on:
+      redis:
+        condition: service_healthy
+      app:
+        condition: service_started
+
   web:
     build: ./frontend
     ports:
       - "3000:80"
     depends_on:
-      - app
+      - gateway
 
 volumes:
   pgdata:

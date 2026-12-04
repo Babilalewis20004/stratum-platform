@@ -8,11 +8,20 @@ An immutable, double-entry ledger with ledger rules enforced in **both** the app
 ## Quick start
 
 ```bash
-docker compose up -d --build          # Postgres, API on :8080, portal on :3000
+docker compose up -d --build          # Postgres, Redis, ledger API, gateway, portal
 ```
 
 Open **http://localhost:3000** and sign in as `operator`, `reconciler` or `auditor` (password = username, dev only).
-Swagger UI: http://localhost:8080/swagger-ui.html · Spec: [`backend/openapi.json`](backend/openapi.json)
+Swagger UI: http://localhost:8000/swagger-ui.html · Spec: [`backend/openapi.json`](backend/openapi.json)
+
+```
+browser ─► :3000 nginx (portal) ─┐
+curl    ─► :8000 gateway ◄───────┘──► :8080 ledger API ──► Postgres
+                │
+                └──► Redis (rate-limit buckets)
+```
+
+The ledger stays reachable directly on :8080 for debugging. Everything else, including the portal, goes through the gateway.
 
 Portal development with hot reload (with the API running on :8080):
 
@@ -117,10 +126,50 @@ Settlements are what the bank says happened. They are matched against journal tr
 
 State changes append an event to `outbox_events` **in the same database transaction**: `journal.transaction.posted`, `journal.transaction.reversed`, `settlement.matched`, `settlement.discrepancy_flagged` and `settlement.written_off`. A relay polls with `FOR UPDATE SKIP LOCKED` and hands events to an `OutboxPublisher`, a logger for now. A message broker replaces it in the workflow-engine project. Delivery is at-least-once; consumers de-duplicate on `event_id`.
 
+## API gateway and distributed rate limiter (`gateway/`)
+
+Spring Cloud Gateway (reactive, Netty) in front of the ledger. Rate limiting uses its own **token bucket in Redis**, so every gateway instance enforces one shared limit.
+
+```bash
+curl -i -u auditor:auditor localhost:8000/api/v1/accounts
+# RateLimit-Limit: 30   RateLimit-Remaining: 29   RateLimit-Reset: 1
+```
+
+**Policy** (`gateway.rate-limit.policies.default` in [`application.yml`](gateway/src/main/resources/application.yml)): a request must pass **both** buckets.
+
+| Bucket | Keyed by | Burst | Sustained | Stops |
+|---|---|---|---|---|
+| per IP | client address | 120 | 20/s | One machine flooding, including with made-up credentials |
+| per client | hash of the `Authorization` header (anonymous requests fall back to IP) | 30 | 5/s | One user or token hogging the API |
+
+Over the limit, the gateway answers **`429`** itself and the ledger never sees the request. The response carries `Retry-After`, the `RateLimit-*` headers and the same RFC 9457 problem JSON the ledger uses. API docs aren't limited, and paths outside the routes are `404` without being proxied.
+
+**How the limiter works** ([`token_bucket.lua`](gateway/src/main/resources/scripts/token_bucket.lua)):
+
+- **One atomic Lua call per request.** It refills each bucket for the time elapsed, checks it, and charges it. With no read-then-write gap, concurrent requests on any number of instances can't both spend the last token.
+- **All-or-nothing across buckets.** Tokens are taken only if *every* bucket can pay, so a request refused by the per-client bucket costs nothing in the per-IP one.
+- **Redis's clock (`TIME`), never the gateway's.** Instances with skewed clocks still agree on how much has refilled.
+- **No timers.** Tokens are computed lazily from the elapsed time. Each key expires once its bucket would be full again, so Redis holds state only for recently active clients.
+- **Clients keyed by a credential hash, not the claimed identity.** The gateway doesn't verify passwords (the ledger does). Keying on the user name would let anyone send `operator:wrong` until the real operator is locked out. A hash means sharing a bucket requires the exact credential. The per-IP bucket covers the opposite trick of inventing new credentials.
+- **`X-Forwarded-For` is trusted only as far as configured** (`TRUSTED_PROXIES`, 1 behind the portal's nginx). The gateway reads the entry appended by the outermost trusted proxy; anything further left is client-supplied and ignored. The gateway must therefore only be reachable through that proxy (port 8000 is published for local use only).
+- **If Redis is down or slower than 250 ms:** `fail-open: true` (default) passes traffic through unlimited and logs it, favouring availability. `fail-open: false` answers `503`, favouring protection.
+
+**Tests** (real Redis via Testcontainers):
+
+- **Two gateway instances** (separate connection pools) fire 400 concurrent requests at a 50-token bucket. Exactly 50 are allowed.
+- The burst, then continuous refill, then `Retry-After` for a multi-token cost. A refusal charges no other bucket, and idle keys expire.
+- End to end over HTTP against a stub ledger:
+  - `429`s never reach the upstream.
+  - Each credential has its own bucket.
+  - Wrong-password guesses don't drain the real user's bucket.
+  - Rotating credentials or spoofing `X-Forwarded-For` still hits the per-IP limit.
+- With Redis unreachable, fail-open returns `200` without headers, and fail-closed returns `503` without touching the ledger.
+
 ## Tests
 
 ```bash
 cd backend && ./gradlew build     # needs Docker running (Testcontainers)
+cd gateway && ./gradlew build     # Redis via Testcontainers
 cd frontend && npm test           # money, API error and session unit tests
 ```
 
@@ -156,3 +205,10 @@ cd frontend && npm test           # money, API error and session unit tests
 - [x] **Week 2:** `Idempotency-Key` handling, concurrency tests (50 threads, A↔B deadlock test), reversals
 - [x] **Week 3:** CSV / webhook settlement import, matching engine, discrepancy API, roles + JWT, keyset pagination, outbox events
 - [x] **Week 4:** React + TypeScript audit portal with a generated client, nginx container, CI for both halves
+
+### Gateway
+
+- [x] **Week 1:** Spring Cloud Gateway in front of the ledger, a multi-bucket Redis token bucket (atomic Lua, Redis clock), `429` with `Retry-After` and `RateLimit-*`, fail-open or fail-closed, a two-instance test, Compose and CI
+- [ ] **Week 2:** a sliding-window limiter, per-route and per-role policies (tighter on money-moving POSTs), runtime reload of limits
+- [ ] **Week 3:** a circuit breaker and timeouts in front of the ledger, JWT verified at the edge (bucket by verified subject), request IDs, access logs
+- [ ] **Week 4:** metrics (Micrometer and Prometheus), a live limiter page in the portal, a k6 load test
