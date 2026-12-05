@@ -54,7 +54,7 @@ services:
       TRUSTED_PROXIES: "1"
     ports:
       - "8000:8000"   # API through the gateway (rate limited)
-      - "8001:8001"   # gateway management: /actuator/health, /admin/ratelimits (never publish in production)
+      - "8001:8001"   # gateway management: /actuator/health, /actuator/prometheus, /admin/ratelimits (never publish in production)
     depends_on:
       redis:
         condition: service_healthy

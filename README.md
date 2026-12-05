@@ -39,6 +39,7 @@ cd frontend && npm install && npm run dev   # http://localhost:5173, proxies /ap
 | **Transfer simulator** | Sends a transfer, then *Retry same key*, *5× in parallel* and *Change body, same key*. The response log shows one posting, replayed responses, and a 422 for key reuse |
 | **Reconciliation** | CSV import with per-row errors, Run matching, and a work queue filtered by status |
 | **Settlement** | Bank-vs-ledger comparison with the difference, manual match and write-off forms (sending `expectedVersion`), and the audit trail |
+| **Rate limits** | Fires a burst of reads through the gateway, one after another or all at once, then probes once a second. A chart plots `RateLimit-Remaining` per request: the allowance draining, the `429`s with `Retry-After`, and the bucket refilling. Hover for each response, or open it as a table with request IDs |
 
 How the portal stays honest:
 
@@ -46,7 +47,7 @@ How the portal stays honest:
 - **CI drift checks:** the backend job fails if `openapi.json` doesn't match the code, and the frontend job fails if `schema.d.ts` doesn't match `openapi.json`.
 - **Money never touches floating point:** amounts stay integer minor units. Formatting and parsing use string and BigInt arithmetic, decimals per currency come from `Intl` (JPY has 0), and input with too many decimals is rejected, not rounded.
 - **Sessions:** the JWT is held in `sessionStorage` (cleared when the tab closes) and dropped on expiry or on any 401. The API's 401 carries a `Bearer` challenge, never `Basic`, so a wrong password shows the portal's own message instead of the browser's native login pop-up.
-- **Same origin:** nginx serves the built portal and proxies `/api`, as does Vite in development, so the API needs no CORS configuration.
+- **Same origin:** nginx serves the built portal and proxies `/api`, as does Vite in development (to the gateway on `:8000`), so the API needs no CORS configuration.
 
 ## Users, roles and authentication
 
@@ -223,7 +224,53 @@ requestId=6f1c… method=POST path=/api/v1/transfers status=504 durationMs=10003
   client=sub:operator ip=172.19.0.1 ratelimit=money:allowed upstream=timeout
 ```
 
-### Tests (70, real Redis via Testcontainers)
+### Metrics (Prometheus on the management port)
+
+`curl localhost:8001/actuator/prometheus`. The management port is never exposed publicly, so metrics sit beside the admin API rather than on `:8000`.
+
+| Metric | Tags | Answers |
+|---|---|---|
+| `gateway_ratelimit_decisions_total` | `policy`, `outcome` (`allowed`, `limited`, `bypassed`, `unavailable`) | Who is being refused, and is the limiter degraded? `bypassed` counts requests let through unlimited while Redis was down (fail-open) |
+| `gateway_ratelimit_check_seconds` (histogram) | `policy`, `result` (`ok`, `error`, `timeout`) | What the atomic Redis check adds to every request |
+| `spring_cloud_gateway_requests_seconds` (histogram) | `routeId`, `status`, `outcome`, `httpMethod` | Latency and status per route, including the responses the gateway gave itself (`429`, fallbacks) |
+| `gateway_upstream_fallbacks_total` | `outcome` (`circuit-open`, `timeout`, `unreachable`, `upstream-503`, …) | Why calls never got a ledger answer |
+| `resilience4j_circuitbreaker_state`, `_calls_seconds`, `_failure_rate` | `name=ledger`, `state` / `kind` | Breaker state and what it counted |
+
+All carry `application=gateway`. The latency metrics publish histogram buckets rather than precomputed percentiles, so p95 can be aggregated across instances:
+
+```promql
+# share of requests refused, per policy
+sum by (policy) (rate(gateway_ratelimit_decisions_total{outcome="limited"}[5m]))
+  / sum by (policy) (rate(gateway_ratelimit_decisions_total[5m]))
+# p99 of the Redis check, all instances
+histogram_quantile(0.99, sum by (le) (rate(gateway_ratelimit_check_seconds_bucket[5m])))
+# alert: the limiter is failing open
+sum(rate(gateway_ratelimit_decisions_total{outcome="bypassed"}[1m])) > 0
+```
+
+### Load test ([`loadtest/ratelimit.js`](loadtest/ratelimit.js), k6)
+
+One signed-in user runs two phases against the Compose stack:
+
+1. **Steady:** 4 requests/s for 30 s, under the 5/s refill rate.
+2. **Overload:** 20 requests/s for 20 s, four times the refill rate.
+
+The thresholds turn the report into a pass/fail check:
+
+- Steady traffic is never refused.
+- Under overload, the 30-token burst plus 5/s gets through: between 20% and 45% of requests.
+- Every response is a `200` or a well-formed `429` (headers, `Retry-After`, problem JSON).
+- A refusal is fast, because a `429` never waits on the ledger: a median under 50 ms, and a p95 under `REFUSAL_P95_MS` (250 ms by default; client-side timings include the network, which on Docker Desktop alone adds ~100 ms at p95). The gateway's own view is the `TOO_MANY_REQUESTS` series of `spring_cloud_gateway_requests_seconds`.
+
+A run on a laptop (Docker Desktop): steady 120/120 allowed; overload **130 of 401** allowed, exactly the 30-token burst plus 5/s × 20 s. Server-side, a `429` took p95 ≤ 45 ms against p95 ≤ 134 ms for a request that reached the ledger.
+
+```bash
+k6 run loadtest/ratelimit.js
+# or without installing k6:
+docker run --rm -i -e BASE_URL=http://host.docker.internal:8000 grafana/k6 run - <loadtest/ratelimit.js
+```
+
+### Tests (75, real Redis via Testcontainers)
 
 - **Two gateway instances** (separate connection pools) fire 400 concurrent requests at a 50-slot limit, once for each algorithm. Exactly 50 are allowed, and the window holds exactly 50 entries.
 - **Algorithm behaviour:**
@@ -257,13 +304,14 @@ requestId=6f1c… method=POST path=/api/v1/transfers status=504 durationMs=10003
   - The ID is generated, kept or replaced, forwarded, and not duplicated by the ledger's echo.
   - It appears in gateway error bodies.
   - Each request gets exactly one access-log line, with the original path even after a fallback, and nothing from the query string or the token.
+- **Metrics,** scraped from the management port after real traffic: allowed and limited counts per policy, the Redis check histogram, per-route timers including `429`s, the breaker state, fallbacks by reason, and no `/actuator/prometheus` on the public port.
 
 ## Tests
 
 ```bash
 cd backend && ./gradlew build     # needs Docker running (Testcontainers)
 cd gateway && ./gradlew build     # Redis via Testcontainers
-cd frontend && npm test           # money, API error and session unit tests
+cd frontend && npm test           # money, API error, session and rate-limit header unit tests
 ```
 
 ## Invariants and where they're enforced
@@ -304,4 +352,4 @@ cd frontend && npm test           # money, API error and session unit tests
 - [x] **Week 1:** Spring Cloud Gateway in front of the ledger, a multi-bucket Redis token bucket (atomic Lua, Redis clock), `429` with `Retry-After` and `RateLimit-*`, fail-open or fail-closed, a two-instance test, Compose and CI
 - [x] **Week 2:** sliding-window limiter (mixed with token buckets in one atomic script), per-route policies (login quota, money, bulk), role-specific limits from JWTs verified at the edge, a global cap, runtime overrides spread by Redis pub/sub
 - [x] **Week 3:** a circuit breaker (after rate limiting, counting only real outages) with per-route timeouts and explained fallbacks, GET retry on connection failure, invalid tokens refused at the edge, end-to-end request IDs (gateway, ledger logs, problem bodies, portal), structured access log
-- [ ] **Week 4:** metrics (Micrometer and Prometheus), a live limiter page in the portal, a k6 load test
+- [x] **Week 4:** Prometheus metrics (decisions per policy, Redis check and per-route latency histograms, breaker state, fallbacks by reason), a live rate-limit page in the portal, a k6 load test with pass/fail thresholds

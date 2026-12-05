@@ -21,6 +21,7 @@ export function Layout() {
           <NavLink to="/accounts">Accounts</NavLink>
           <NavLink to="/transfers">Transfer simulator</NavLink>
           <NavLink to="/reconciliation">Reconciliation</NavLink>
+          <NavLink to="/rate-limits">Rate limits</NavLink>
         </nav>
         <div className="sidebar-footer">
           <div>

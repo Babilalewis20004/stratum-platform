@@ -5,8 +5,9 @@ export default defineConfig({
   plugins: [react()],
   server: {
     port: 5173,
-    // Same-origin in development: no CORS configuration needed on the API.
-    proxy: { "/api": "http://localhost:8080" },
+    // Same-origin in development: no CORS configuration needed on the API. Through the
+    // gateway (:8000), as in production, so rate limits and request IDs behave the same.
+    proxy: { "/api": "http://localhost:8000" },
   },
   test: {
     environment: "jsdom",

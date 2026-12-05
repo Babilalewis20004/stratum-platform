@@ -27,6 +27,9 @@ dependencies {
 	// JWT verification only (Nimbus). Not the security starter: the gateway has no login of its own.
 	implementation("org.springframework.security:spring-security-oauth2-jose")
 	implementation("org.springframework.cloud:spring-cloud-starter-circuitbreaker-reactor-resilience4j")
+	// Metrics: Prometheus format on the management port, plus circuit-breaker state gauges.
+	runtimeOnly("io.micrometer:micrometer-registry-prometheus")
+	implementation("io.github.resilience4j:resilience4j-micrometer")
 	testImplementation("org.springframework.boot:spring-boot-starter-actuator-test")
 	testImplementation("org.springframework.boot:spring-boot-starter-data-redis-reactive-test")
 	testImplementation("org.springframework.boot:spring-boot-starter-validation-test")

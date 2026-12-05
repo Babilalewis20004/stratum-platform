@@ -7,6 +7,7 @@ import { Layout } from "./components/Layout";
 import { AccountDetailPage } from "./pages/AccountDetailPage";
 import { AccountsPage } from "./pages/AccountsPage";
 import { LoginPage } from "./pages/LoginPage";
+import { RateLimitPage } from "./pages/RateLimitPage";
 import { ReconciliationPage } from "./pages/ReconciliationPage";
 import { SettlementPage } from "./pages/SettlementPage";
 import { TransactionPage } from "./pages/TransactionPage";
@@ -36,6 +37,7 @@ createRoot(document.getElementById("root")!).render(
             <Route path="/transfers" element={<TransferPage />} />
             <Route path="/reconciliation" element={<ReconciliationPage />} />
             <Route path="/reconciliation/settlements/:id" element={<SettlementPage />} />
+            <Route path="/rate-limits" element={<RateLimitPage />} />
           </Route>
           <Route path="*" element={<Navigate to="/accounts" replace />} />
         </Routes>

@@ -177,3 +177,37 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .login .card { width: 100%; max-width: 400px; }
 .login .card-body { display: grid; gap: 16px; padding: 28px; }
 .dev-users { display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* --- rate limits --------------------------------------------------------------------- */
+.burst-controls { align-items: end; gap: 18px; }
+.burst-controls .field { width: 120px; }
+.burst-controls .spacer { flex: 1; }
+.stat-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+@media (max-width: 900px) { .stat-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.stat-tile { padding: 14px 18px; }
+.stat-label { color: var(--muted); font-size: 12.5px; font-weight: 500; }
+.stat-value { font-size: 26px; font-weight: 650; margin-top: 2px; }
+.burst-chart { position: relative; }
+.burst-chart svg { width: 100%; height: auto; display: block; }
+.burst-chart .legend { display: flex; gap: 18px; font-size: 12.5px; color: var(--muted); margin-bottom: 6px; }
+.burst-chart .legend span { display: inline-flex; align-items: center; gap: 6px; }
+.burst-chart .key { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.burst-chart .key.allowed, .burst-chart .bar.allowed { background: var(--accent); fill: var(--accent); }
+.burst-chart .key.limited, .burst-chart .bar.limited { background: var(--danger); fill: var(--danger); }
+.burst-chart .key.other, .burst-chart .bar.other { background: var(--warning); fill: var(--warning); }
+.burst-chart .grid { stroke: var(--border); stroke-width: 1; }
+.burst-chart .axis { stroke: #cfd6de; stroke-width: 1; }
+.burst-chart .divider { stroke: var(--faint); stroke-width: 1; }
+.burst-chart .tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.burst-chart .hit { fill: transparent; }
+.burst-chart .hit:hover { fill: rgb(16 24 40 / 4%); }
+.chart-tip {
+  position: absolute; top: 28px; transform: translateX(-50%); pointer-events: none; z-index: 2;
+  background: #101820; color: #fff; border-radius: 8px; padding: 8px 10px; font-size: 12px;
+  display: grid; gap: 1px; white-space: nowrap; box-shadow: var(--shadow);
+}
+.chart-tip span { color: #c9d1da; }
+.table-view summary { cursor: pointer; color: var(--accent); font-weight: 500; }
+.table-view .table-wrap { margin-top: 10px; max-height: 360px; overflow-y: auto; }
+.explain p { margin: 0 0 10px; color: var(--muted); }
+.explain p:last-child { margin: 0; }

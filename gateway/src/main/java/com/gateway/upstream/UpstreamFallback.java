@@ -5,6 +5,9 @@ import static org.springframework.cloud.gateway.support.ServerWebExchangeUtils.C
 import com.gateway.web.Problems;
 import com.gateway.web.RequestIds;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter.MeterProvider;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.util.concurrent.TimeoutException;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -47,10 +50,15 @@ public class UpstreamFallback {
 
     private final Problems problems;
     private final UpstreamProperties props;
+    /** gateway.upstream.fallbacks{outcome}: requests the gateway answered because the ledger could not. */
+    private final MeterProvider<Counter> fallbacks;
 
-    public UpstreamFallback(Problems problems, UpstreamProperties props) {
+    public UpstreamFallback(Problems problems, UpstreamProperties props, MeterRegistry registry) {
         this.problems = problems;
         this.props = props;
+        this.fallbacks = Counter.builder("gateway.upstream.fallbacks")
+                .description("Ledger calls answered by the gateway's fallback, by reason")
+                .withRegistry(registry);
     }
 
     @Bean
@@ -94,6 +102,7 @@ public class UpstreamFallback {
 
     private Mono<ServerResponse> respond(ServerWebExchange exchange, HttpStatus status, String type, String title,
             String detail, String instance, long retryAfterSeconds) {
+        fallbacks.withTags("outcome", String.valueOf(exchange.getAttributes().get(OUTCOME_ATTRIBUTE))).increment();
         ServerResponse.BodyBuilder builder = ServerResponse.status(status).contentType(MediaType.APPLICATION_PROBLEM_JSON);
         if (retryAfterSeconds > 0) {
             builder.header(HttpHeaders.RETRY_AFTER, Long.toString(retryAfterSeconds));

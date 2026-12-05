@@ -13,6 +13,10 @@ spring:
     gateway:
       server:
         webflux:
+          # spring.cloud.gateway.requests{routeId,status,outcome,httpMethod}: latency per route,
+          # including requests the gateway itself answered (429, fallback 503/504).
+          metrics:
+            enabled: true
           httpclient:
             connect-timeout: 2000      # ms
             response-timeout: 15s      # fallback; every route below sets its own
@@ -99,15 +103,25 @@ spring:
                 - *ledger-breaker
                 - *read-retry
 
-# The gateway's own health and admin endpoints are on a separate port, which must never be
-# exposed publicly: /admin/ratelimits there can change limits.
+# The gateway's own health, metrics and admin endpoints are on a separate port, which must never
+# be exposed publicly: /admin/ratelimits there can change limits. Prometheus scrapes
+# :8001/actuator/prometheus.
 management:
   server:
     port: ${MANAGEMENT_PORT:8001}
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
+  metrics:
+    tags:
+      application: gateway
+    distribution:
+      # Histogram buckets, so Prometheus can compute p95/p99 across instances
+      # (histogram_quantile), which averaged client-side percentiles cannot.
+      percentiles-histogram:
+        spring.cloud.gateway.requests: true
+        gateway.ratelimit.check: true
   endpoint:
     health:
       show-details: always

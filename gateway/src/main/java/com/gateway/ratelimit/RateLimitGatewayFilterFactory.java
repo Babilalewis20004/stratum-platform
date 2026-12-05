@@ -4,8 +4,13 @@ import com.gateway.identity.Caller;
 import com.gateway.identity.CallerResolver;
 import com.gateway.ratelimit.MultiLimitRateLimiter.Limit;
 import com.gateway.web.Problems;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter.MeterProvider;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.cloud.gateway.filter.GatewayFilter;
@@ -51,15 +56,27 @@ public class RateLimitGatewayFilterFactory extends AbstractGatewayFilterFactory<
     private final CallerResolver callers;
     private final RateLimitProperties props;
     private final Problems problems;
+    private final MeterRegistry registry;
+    /** gateway.ratelimit.decisions{policy,outcome}: one count per request a policy judged. */
+    private final MeterProvider<Counter> decisions;
+    /** gateway.ratelimit.check{policy,result}: the Redis round trip, ok / error / timeout. */
+    private final MeterProvider<Timer> checks;
 
     public RateLimitGatewayFilterFactory(MultiLimitRateLimiter limiter, PolicyStore policies, CallerResolver callers,
-            RateLimitProperties props, Problems problems) {
+            RateLimitProperties props, Problems problems, MeterRegistry registry) {
         super(Config.class);
         this.limiter = limiter;
         this.policies = policies;
         this.callers = callers;
         this.props = props;
         this.problems = problems;
+        this.registry = registry;
+        this.decisions = Counter.builder("gateway.ratelimit.decisions")
+                .description("Rate-limit decisions: allowed, limited, bypassed (Redis down, fail-open) or unavailable (fail-closed)")
+                .withRegistry(registry);
+        this.checks = Timer.builder("gateway.ratelimit.check")
+                .description("Time for the atomic Redis check of all of a request's limits")
+                .withRegistry(registry);
     }
 
     public static class Config {
@@ -96,8 +113,14 @@ public class RateLimitGatewayFilterFactory extends AbstractGatewayFilterFactory<
 
             // Only the limiter's own failures (Redis down or slow) are handled here; anything the
             // upstream does later in chain.filter() is outside this onErrorResume.
-            Mono<RateLimitDecision> check = limiter.tryConsume(limits)
-                    .timeout(props.redisTimeout())
+            Mono<RateLimitDecision> check = Mono.defer(() -> {
+                        Timer.Sample sample = Timer.start(registry);
+                        return limiter.tryConsume(limits)
+                                .timeout(props.redisTimeout())
+                                .doOnSuccess(d -> sample.stop(checks.withTags("policy", policy, "result", "ok")))
+                                .doOnError(e -> sample.stop(checks.withTags("policy", policy,
+                                        "result", e instanceof TimeoutException ? "timeout" : "error")));
+                    })
                     .onErrorResume(e -> {
                         log.warn("Rate limiter unavailable for policy '{}', failing {}: {}",
                                 policy, props.failOpen() ? "open" : "closed", e.toString());
@@ -107,6 +130,7 @@ public class RateLimitGatewayFilterFactory extends AbstractGatewayFilterFactory<
             return check.flatMap(d -> {
                 String outcome = d == BYPASS ? "bypassed" : d == UNAVAILABLE ? "unavailable" : d.allowed() ? "allowed" : "limited";
                 exchange.getAttributes().put(OUTCOME_ATTRIBUTE, policy + ":" + outcome);
+                decisions.withTags("policy", policy, "outcome", outcome).increment();
                 if (d == BYPASS) {
                     return chain.filter(exchange); // degraded: unlimited, no headers
                 }
