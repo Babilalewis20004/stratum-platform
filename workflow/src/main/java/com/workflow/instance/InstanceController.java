@@ -48,13 +48,17 @@ public class InstanceController {
         return store.history(TenantAuthFilter.tenant(request).id(), id);
     }
 
-    /** Stops an instance that hasn't finished; its open approvals are cancelled. */
+    /**
+     * Stops an instance that hasn't finished; its open approvals are cancelled and its completed
+     * transfers undone. 200 if it stopped (or started undoing) at once; 202 if a step is running,
+     * in which case it stops when that step finishes.
+     */
     @org.springframework.web.bind.annotation.PostMapping("/{id}/cancel")
-    public InstanceView cancel(@PathVariable UUID id,
+    public org.springframework.http.ResponseEntity<InstanceView> cancel(@PathVariable UUID id,
             @jakarta.validation.Valid @org.springframework.web.bind.annotation.RequestBody(required = false) CancelRequest body,
             HttpServletRequest request) {
         UUID tenant = TenantAuthFilter.tenant(request).id();
-        commands.cancel(tenant, id, body == null || body.reason() == null ? "cancelled" : "cancelled: " + body.reason());
-        return store.get(tenant, id);
+        boolean now = commands.cancel(tenant, id, body == null || body.reason() == null ? "cancelled" : "cancelled: " + body.reason());
+        return org.springframework.http.ResponseEntity.status(now ? 200 : 202).body(store.get(tenant, id));
     }
 }

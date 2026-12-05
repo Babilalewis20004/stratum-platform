@@ -6,8 +6,16 @@ spring:
     name: workflow
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5433/workflow}
-    username: ${DB_USER:workflow}
+    # The service runs as a role that owns nothing and is subject to row-level security.
+    username: ${DB_APP_USER:workflow_app}
+    password: ${DB_APP_PASSWORD:workflow_app}
+  flyway:
+    # Migrations run as the schema owner, on their own connection.
+    user: ${DB_USER:workflow}
     password: ${DB_PASSWORD:workflow}
+    placeholders:
+      appuser: ${DB_APP_USER:workflow_app}
+      apppassword: ${DB_APP_PASSWORD:workflow_app}
   mvc:
     problemdetails:
       enabled: true

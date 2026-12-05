@@ -1,5 +1,6 @@
 package com.workflow.event;
 
+import com.workflow.db.DbScope;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
@@ -26,6 +27,7 @@ public class LedgerEventListener {
             concurrency = "${workflow.consumer-concurrency}")
     public void onEvent(ConsumerRecord<String, String> record) {
         LedgerEvent event = LedgerEvent.parse(record.value(), json);
-        intake.accept(event, record.topic(), record.partition(), record.offset());
+        // An event may start instances for any tenant.
+        DbScope.asSystem(() -> intake.accept(event, record.topic(), record.partition(), record.offset()));
     }
 }

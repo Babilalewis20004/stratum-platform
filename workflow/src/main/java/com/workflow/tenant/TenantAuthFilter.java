@@ -1,6 +1,7 @@
 package com.workflow.tenant;
 
 import com.workflow.WorkflowProperties;
+import com.workflow.db.DbScope;
 import com.workflow.web.Problems;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -56,8 +57,11 @@ public class TenantAuthFilter extends OncePerRequestFilter {
                         "A valid " + ADMIN_HEADER + " header is required.", path);
                 return;
             }
+            // The operator works across tenants.
+            unwrap(() -> DbScope.asSystem(() -> proceed(chain, request, response)));
         } else if (path.startsWith("/api/")) {
-            Optional<Tenant> tenant = bearer(request).flatMap(tenants::findByApiKey);
+            // Finding the key's tenant means searching all tenants; nothing after it does.
+            Optional<Tenant> tenant = DbScope.asSystem(() -> bearer(request).flatMap(tenants::findByApiKey));
             if (tenant.isEmpty()) {
                 response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "Bearer realm=\"workflow\"");
                 problems.write(response, HttpStatus.UNAUTHORIZED, "unauthorized", "Unauthorized",
@@ -65,8 +69,37 @@ public class TenantAuthFilter extends OncePerRequestFilter {
                 return;
             }
             request.setAttribute(ATTRIBUTE, tenant.get());
+            // From here on, Postgres shows this request only this tenant's rows, whatever the code asks for.
+            unwrap(() -> DbScope.asTenant(tenant.get().id(), () -> proceed(chain, request, response)));
+        } else {
+            chain.doFilter(request, response);
         }
-        chain.doFilter(request, response);
+    }
+
+    /** Carries the chain's checked exceptions through the scope's Runnable. */
+    private static final class Checked extends RuntimeException {
+        Checked(Exception cause) {
+            super(cause);
+        }
+    }
+
+    private static void proceed(FilterChain chain, HttpServletRequest request, HttpServletResponse response) {
+        try {
+            chain.doFilter(request, response);
+        } catch (IOException | ServletException e) {
+            throw new Checked(e);
+        }
+    }
+
+    private static void unwrap(Runnable scoped) throws IOException, ServletException {
+        try {
+            scoped.run();
+        } catch (Checked c) {
+            if (c.getCause() instanceof IOException io) {
+                throw io;
+            }
+            throw (ServletException) c.getCause();
+        }
     }
 
     private static Optional<String> bearer(HttpServletRequest request) {

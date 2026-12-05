@@ -14,8 +14,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * Just enough of the ledger's API for the engine: sign-in, reversals and reading a
- * transaction's status. Responses per transaction can be scripted (503 twice, then 200, ...).
+ * Just enough of the ledger's API for the engine: sign-in, transfers, reversals and reading a
+ * transaction's status. Responses can be scripted (503 twice, then 200, ...). Like the real
+ * ledger, a repeated idempotency key replays the first result.
  */
 public class StubLedger implements AutoCloseable {
 
@@ -44,7 +45,43 @@ public class StubLedger implements AutoCloseable {
             send(ex, 200, "{\"accessToken\": \"stub-token\", \"expiresIn\": 3600, \"roles\": [\"OPERATOR\"]}", Map.of());
         });
         server.createContext("/api/v1/transactions/", this::transactions);
+        server.createContext("/api/v1/transfers", this::transfers);
         server.start();
+    }
+
+    /** A transfer the engine posted: who it debited, and the transaction the stub created (or replayed). */
+    public record Transfer(UUID debitAccountId, String idempotencyKey, String body, UUID transactionId) {}
+
+    private final List<Transfer> transfers = new CopyOnWriteArrayList<>();
+    private final Map<UUID, Deque<Reply>> transferScripts = new ConcurrentHashMap<>();
+    private final Map<String, UUID> transferReplays = new ConcurrentHashMap<>();
+
+    /** The next replies for transfers debiting this account, in order; after them, 201. */
+    public void scriptTransfers(UUID debitAccountId, Reply... replies) {
+        transferScripts.put(debitAccountId, new ArrayDeque<>(List.of(replies)));
+    }
+
+    /** Every call debiting this account, replays included. */
+    public List<Transfer> transfersFrom(UUID debitAccountId) {
+        return transfers.stream().filter(t -> t.debitAccountId().equals(debitAccountId)).toList();
+    }
+
+    private void transfers(HttpExchange ex) throws IOException {
+        String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        String key = ex.getRequestHeaders().getFirst("Idempotency-Key");
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"debitAccountId\":\"([^\"]+)\"").matcher(body);
+        UUID debit = m.find() ? UUID.fromString(m.group(1)) : null;
+        Deque<Reply> script = debit == null ? null : transferScripts.get(debit);
+        Reply reply = script == null ? null : script.poll();
+        if (reply != null) {
+            transfers.add(new Transfer(debit, key, body, null));
+            send(ex, reply.status(), reply.body(), reply.headers());
+            return;
+        }
+        // Like the ledger: the same key replays the same transaction.
+        UUID tx = transferReplays.computeIfAbsent(key, k -> UUID.randomUUID());
+        transfers.add(new Transfer(debit, key, body, tx));
+        send(ex, 201, "{\"id\": \"" + tx + "\", \"status\": \"POSTED\"}", Map.of());
     }
 
     public String url() {

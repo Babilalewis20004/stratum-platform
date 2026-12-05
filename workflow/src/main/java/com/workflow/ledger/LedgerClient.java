@@ -27,9 +27,9 @@ import tools.jackson.databind.json.JsonMapper;
 public class LedgerClient {
 
     public sealed interface Result {
-        /** The ledger posted the reversal (or replayed it, for a repeated idempotency key). */
-        record Reversed(UUID reversalId) implements Result {}
-        /** Someone else had already reversed it: the goal is met, but not by this call. */
+        /** The ledger posted the transaction (or replayed it, for a repeated idempotency key). */
+        record Posted(UUID transactionId) implements Result {}
+        /** A reversal whose transaction someone else had already reversed: the goal is met, but not by this call. */
         record AlreadyReversed() implements Result {}
         /** The ledger refused for good (insufficient funds, not found, not reversible). */
         record Refused(int status, String reason) implements Result {}
@@ -64,26 +64,44 @@ public class LedgerClient {
      * replays that result instead of reversing twice.
      */
     public Result reverse(UUID transactionId, UUID idempotencyKey, String referenceCode, String description) {
+        return post("/api/v1/transactions/" + transactionId + "/reversals", idempotencyKey,
+                json.createObjectNode().put("referenceCode", referenceCode).put("description", description),
+                () -> "REVERSED".equals(transactionStatus(transactionId)));
+    }
+
+    /**
+     * Posts a two-leg transfer. As with reversals, {@code idempotencyKey} must be the same on every
+     * retry, so a transfer whose response was lost is replayed, not posted twice.
+     */
+    public Result transfer(UUID idempotencyKey, UUID debitAccountId, UUID creditAccountId, long amountMinorUnits,
+            String currency, String referenceCode, String description) {
+        return post("/api/v1/transfers", idempotencyKey, json.createObjectNode()
+                .put("debitAccountId", debitAccountId.toString())
+                .put("creditAccountId", creditAccountId.toString())
+                .put("amountMinorUnits", amountMinorUnits)
+                .put("currency", currency)
+                .put("referenceCode", referenceCode)
+                .put("description", description), () -> false);
+    }
+
+    /** {@code goalMet}: on a 409, whether what the call wanted is true anyway. */
+    private Result post(String uri, UUID idempotencyKey, JsonNode body, java.util.function.BooleanSupplier goalMet) {
         try {
-            var res = http.post().uri("/api/v1/transactions/{id}/reversals", transactionId)
+            var res = http.post().uri(uri)
                     .header(HttpHeaders.AUTHORIZATION, "Bearer " + token())
                     .header("Idempotency-Key", idempotencyKey.toString())
                     .contentType(MediaType.APPLICATION_JSON)
-                    .body(json.writeValueAsString(json.createObjectNode()
-                            .put("referenceCode", referenceCode)
-                            .put("description", description)))
+                    .body(json.writeValueAsString(body))
                     .exchange((req, response) -> new Response(response.getStatusCode(),
                             new String(response.getBody().readAllBytes(), StandardCharsets.UTF_8),
                             response.getHeaders().getFirst(HttpHeaders.RETRY_AFTER)), true);
             int status = res.status().value();
             if (res.status().is2xxSuccessful()) {
-                return new Result.Reversed(UUID.fromString(json.readTree(res.body()).get("id").asString()));
+                return new Result.Posted(UUID.fromString(json.readTree(res.body()).get("id").asString()));
             }
             if (status == 409) {
-                // Either already reversed (goal met) or not reversible: ask the ledger which.
-                return "REVERSED".equals(transactionStatus(transactionId))
-                        ? new Result.AlreadyReversed()
-                        : new Result.Refused(status, detail(res.body()));
+                // A reversal: either already reversed (goal met) or not reversible. Ask the ledger which.
+                return goalMet.getAsBoolean() ? new Result.AlreadyReversed() : new Result.Refused(status, detail(res.body()));
             }
             if (status == 401) {
                 token = null; // expired or rotated secret: sign in again next try

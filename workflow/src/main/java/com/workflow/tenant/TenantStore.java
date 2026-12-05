@@ -19,9 +19,11 @@ public class TenantStore {
     }
 
     private final JdbcClient jdbc;
+    private final java.time.Clock clock;
 
-    public TenantStore(JdbcClient jdbc) {
+    public TenantStore(JdbcClient jdbc, java.time.Clock clock) {
         this.jdbc = jdbc;
+        this.clock = clock;
     }
 
     public Created create(String name) {
@@ -36,6 +38,38 @@ public class TenantStore {
         } catch (DuplicateKeyException e) {
             throw new NameTakenException(name);
         }
+    }
+
+    /** A tenant as the operator sees it: its quota, and how much of it is in use right now. */
+    public record Usage(UUID id, String name, int maxConcurrent, long running, long due, java.time.OffsetDateTime createdAt) {}
+
+    /** Counted the way the engine counts: live leases, and instances due by the engine's clock. */
+    private static final String USAGE = """
+            select t.id, t.name, t.max_concurrent, t.created_at,
+                   (select count(*) from workflow_instances i where i.tenant_id = t.id and i.status = 'RUNNING' and i.due_at > :now) as running,
+                   (select count(*) from workflow_instances i where i.tenant_id = t.id
+                       and i.status in ('PENDING', 'WAITING', 'RUNNING') and i.due_at <= :now) as due
+              from tenants t""";
+
+    public java.util.List<Usage> usage() {
+        return jdbc.sql(USAGE + " order by t.name").param("now", now()).query(Usage.class).list();
+    }
+
+    public Usage usage(UUID id) {
+        return jdbc.sql(USAGE + " where t.id = :id").param("now", now()).param("id", id).query(Usage.class).optional()
+                .orElseThrow(() -> new java.util.NoSuchElementException("No tenant " + id + "."));
+    }
+
+    private java.time.OffsetDateTime now() {
+        return com.workflow.engine.InstanceRuntime.ts(clock.instant());
+    }
+
+    /** Takes effect at the next claim; instances already running finish their step. */
+    public Usage setMaxConcurrent(UUID id, int max) {
+        if (jdbc.sql("update tenants set max_concurrent = ? where id = ?").params(max, id).update() == 0) {
+            throw new java.util.NoSuchElementException("No tenant " + id + ".");
+        }
+        return usage(id);
     }
 
     public Optional<Tenant> findByApiKey(String key) {

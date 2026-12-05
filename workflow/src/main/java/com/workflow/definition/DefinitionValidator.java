@@ -39,7 +39,12 @@ public final class DefinitionValidator {
             "wait", Set.of("duration", "next"),
             "branch", Set.of("cases", "otherwise"),
             "ledger.reverse", Set.of("next"),
+            "ledger.transfer", Set.of("next", "debit", "credit", "amount", "currency"),
+            "fail", Set.of("reason"),
             "end", Set.of());
+    private static final String TYPES = "approval, wait, branch, ledger.reverse, ledger.transfer, fail, end";
+    private static final Pattern UUID_TEXT = Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+    private static final Pattern CURRENCY = Pattern.compile("[A-Z]{3}");
 
     private DefinitionValidator() {}
 
@@ -124,7 +129,7 @@ public final class DefinitionValidator {
             Map<String, List<String>> edges, List<Violation> out) {
         Set<String> allowed = s.type() == null ? null : FIELDS.get(s.type());
         if (allowed == null) {
-            out.add(new Violation(p + ".type", "must be one of approval, wait, branch, ledger.reverse, end"));
+            out.add(new Violation(p + ".type", "must be one of " + TYPES));
             return;
         }
         Map<String, Object> present = new LinkedHashMap<>();
@@ -135,6 +140,11 @@ public final class DefinitionValidator {
         present.put("assignee", s.assignee());
         present.put("cases", s.cases());
         present.put("otherwise", s.otherwise());
+        present.put("debit", s.debit());
+        present.put("credit", s.credit());
+        present.put("amount", s.amount());
+        present.put("currency", s.currency());
+        present.put("reason", s.reason());
         present.forEach((field, value) -> {
             if (value != null && !allowed.contains(field)) {
                 out.add(new Violation(p + "." + field, "not allowed on a " + s.type() + " step"));
@@ -196,9 +206,48 @@ public final class DefinitionValidator {
                 }
                 reference(s.next(), p + ".next", index, targets, out);
             }
+            case "ledger.transfer" -> {
+                ref(s.debit(), p + ".debit", true, "an account id",
+                        v -> v.isString() && UUID_TEXT.matcher(v.asString()).matches(), out);
+                ref(s.credit(), p + ".credit", true, "an account id",
+                        v -> v.isString() && UUID_TEXT.matcher(v.asString()).matches(), out);
+                ref(s.amount(), p + ".amount", true, "a positive whole number of minor units",
+                        v -> v.isIntegralNumber() && v.canConvertToLong() && v.asLong() > 0, out);
+                ref(s.currency(), p + ".currency", false, "a currency code such as GBP",
+                        v -> v.isString() && CURRENCY.matcher(v.asString()).matches(), out);
+                if (s.debit() != null && s.credit() != null && s.debit().path() == null
+                        && s.debit().equals(s.credit())) {
+                    out.add(new Violation(p + ".credit", "must differ from debit"));
+                }
+                reference(s.next(), p + ".next", index, targets, out);
+            }
+            case "fail" -> {
+                if (s.reason() == null || s.reason().isBlank() || s.reason().length() > 500) {
+                    out.add(new Violation(p + ".reason", "is required, at most 500 characters"));
+                }
+            }
             default -> {
                 // end: no outgoing edges
             }
+        }
+    }
+
+    /** A {@code {"value": ...}} that passes {@code valid}, or a {@code {"path": "/..."}} read at run time. */
+    private static void ref(WorkflowDefinition.Ref r, String path, boolean required, String expected,
+            java.util.function.Predicate<tools.jackson.databind.JsonNode> valid, List<Violation> out) {
+        if (r == null) {
+            if (required) {
+                out.add(new Violation(path, "is required: {\"value\": ...} or {\"path\": \"/...\"}"));
+            }
+            return;
+        }
+        boolean hasValue = r.value() != null && !r.value().isNull();
+        if (hasValue == (r.path() != null)) {
+            out.add(new Violation(path, "needs exactly one of value or path"));
+        } else if (r.path() != null && !r.path().startsWith("/")) {
+            out.add(new Violation(path + ".path", "must be a JSON Pointer such as /entries/0/amountMinorUnits"));
+        } else if (hasValue && !valid.test(r.value())) {
+            out.add(new Violation(path + ".value", "must be " + expected));
         }
     }
 

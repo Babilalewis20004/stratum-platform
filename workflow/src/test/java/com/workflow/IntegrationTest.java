@@ -2,7 +2,10 @@ package com.workflow;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.workflow.db.DbScope;
 import com.workflow.engine.Engine;
+import com.zaxxer.hikari.HikariDataSource;
+import org.testcontainers.postgresql.PostgreSQLContainer;
 import com.workflow.event.EventIntake;
 import com.workflow.event.LedgerEvent;
 import java.time.Instant;
@@ -33,8 +36,11 @@ public abstract class IntegrationTest {
 
     @Value("${local.server.port}")
     protected int port;
-    @Autowired
+    /** The schema owner's view, past row-level security: for asserting on any tenant's rows. */
     protected JdbcClient jdbc;
+    /** What the application's own connections see (row-level security applies). */
+    @Autowired
+    protected JdbcClient appJdbc;
     @Autowired
     protected MutableClock clock;
     @Autowired
@@ -43,6 +49,20 @@ public abstract class IntegrationTest {
     protected EventIntake intake;
 
     protected final JsonMapper json = JsonMapper.builder().build();
+
+    private static final java.util.Map<String, JdbcClient> OWNERS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    @Autowired
+    void ownerJdbc(PostgreSQLContainer postgres) {
+        this.jdbc = OWNERS.computeIfAbsent(postgres.getJdbcUrl(), url -> {
+            HikariDataSource pool = new HikariDataSource();
+            pool.setJdbcUrl(url);
+            pool.setUsername(postgres.getUsername());
+            pool.setPassword(postgres.getPassword());
+            pool.setMaximumPoolSize(4);
+            return JdbcClient.create(pool);
+        });
+    }
 
     protected Api api() {
         return new Api(port);
@@ -65,8 +85,9 @@ public abstract class IntegrationTest {
                              {"accountId": "%s", "direction": "CREDIT", "amountMinorUnits": %d}]}"""
                 .formatted(transactionId, transactionId.toString().substring(0, 6), currency,
                         marker == null ? "null" : "\"" + marker + "\"", UUID.randomUUID(), amount, UUID.randomUUID(), amount);
-        intake.accept(new LedgerEvent(eventId, "journal.transaction.posted", "JournalTransaction", transactionId,
-                Instant.now(), json.readTree(payload)), "test", 0, 0);
+        // As the Kafka listener does: an event may start instances for any tenant.
+        DbScope.asSystem(() -> intake.accept(new LedgerEvent(eventId, "journal.transaction.posted", "JournalTransaction",
+                transactionId, Instant.now(), json.readTree(payload)), "test", 0, 0));
         return eventId;
     }
 

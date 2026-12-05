@@ -14,19 +14,25 @@ import org.springframework.stereotype.Repository;
 @Repository
 public class InstanceStore {
 
-    public static final Set<String> STATUSES = Set.of("PENDING", "RUNNING", "WAITING", "COMPLETED", "FAILED", "CANCELLED");
+    public static final Set<String> STATUSES = Set.of("PENDING", "RUNNING", "WAITING", "COMPENSATING", "COMPLETED",
+            "FAILED", "CANCELLED");
 
     public record Page(List<InstanceView> items, String nextCursor) {}
 
+    /** COMPENSATING: stopping (failed or cancelled), undoing completed steps first. */
+    private static final String STATUS = """
+            case when i.compensating_for is not null and i.status in ('PENDING', 'RUNNING') then 'COMPENSATING'
+                 else i.status end""";
+
     private static final String SELECT = """
-            select i.id, d.name as definition_name, d.version as definition_version, i.status, i.current_step,
+            select i.id, d.name as definition_name, d.version as definition_version, %s as status, i.current_step,
                    i.event_id, e.event_type, e.aggregate_id,
                    case when i.status = 'RUNNING' then null else i.due_at end as due_at,
-                   i.attempts, i.last_error, i.created_at, i.updated_at, i.completed_at
+                   i.attempts, i.last_error, i.cancel_requested, i.created_at, i.updated_at, i.completed_at
               from workflow_instances i
               join workflow_definitions d on d.id = i.definition_id
               join inbox_events e on e.event_id = i.event_id
-            """;
+            """.formatted(STATUS);
 
     private final JdbcClient jdbc;
 
@@ -51,7 +57,7 @@ public class InstanceStore {
         StringBuilder sql = new StringBuilder(SELECT).append(" where i.tenant_id = ?");
         List<Object> params = new ArrayList<>(List.of(tenantId));
         if (status != null) {
-            sql.append(" and i.status = ?");
+            sql.append(" and (").append(STATUS).append(") = ?");
             params.add(status);
         }
         if (cursor != null) {

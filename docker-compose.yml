@@ -118,6 +118,9 @@ services:
       DB_URL: jdbc:postgresql://workflow-db:5432/workflow
       DB_USER: workflow
       DB_PASSWORD: workflow
+      # The service itself connects as this role (created by the migrations), which row-level security applies to.
+      DB_APP_USER: workflow_app
+      DB_APP_PASSWORD: workflow_app
       KAFKA_BOOTSTRAP: kafka:9092
       # Development value only: creating tenants needs it in X-Admin-Token.
       WORKFLOW_ADMIN_TOKEN: ${WORKFLOW_ADMIN_TOKEN:-dev-only-admin-token-change-me}

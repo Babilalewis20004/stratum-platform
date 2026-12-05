@@ -108,7 +108,7 @@ class EngineConcurrencyIntegrationTest extends IntegrationTest {
         // The "dead" worker wakes up and tries to carry on: every write is refused.
         long historyBefore = historyCount(id);
         assertThat(runtime.checkpoint(stale, jdbc -> jdbc.sql("update workflow_instances set status = 'FAILED' where id = ?")
-                .param(id).update())).isFalse();
+                .param(id).update())).isEqualTo(InstanceRuntime.Checkpointed.LOST);
         engine.run(stale);
         assertThat(status(id)).isEqualTo("COMPLETED");
         assertThat(historyCount(id)).isEqualTo(historyBefore);

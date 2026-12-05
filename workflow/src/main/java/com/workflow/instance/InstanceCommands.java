@@ -3,6 +3,7 @@ package com.workflow.instance;
 import static com.workflow.engine.InstanceRuntime.history;
 import static com.workflow.engine.InstanceRuntime.ts;
 
+import com.workflow.engine.InstanceRuntime;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.NoSuchElementException;
@@ -58,25 +59,40 @@ public class InstanceCommands {
                 .params(ts(now), ts(now), instanceId).update();
     }
 
+    /**
+     * Cancels an instance. If it is waiting or pending, at once: its open approvals close, and if
+     * it has completed steps to undo it compensates first. If a worker is running a step right
+     * now, the cancel is recorded and applied at that worker's next checkpoint, after the step's
+     * effect is recorded, so nothing the step did escapes compensation. Returns true if it took
+     * effect at once, false if it was only requested.
+     */
     @Transactional
-    public void cancel(UUID tenantId, UUID instanceId, String reason) {
-        String status = jdbc.sql("select status from workflow_instances where id = ? and tenant_id = ? for update")
-                .params(instanceId, tenantId).query(String.class).optional()
+    public boolean cancel(UUID tenantId, UUID instanceId, String reason) {
+        record Row(String status, String compensatingFor, boolean cancelRequested, String currentStep) {}
+        Row row = jdbc.sql("""
+                        select status, compensating_for, cancel_requested, current_step
+                          from workflow_instances where id = ? and tenant_id = ? for update""")
+                .params(instanceId, tenantId).query(Row.class).optional()
                 .orElseThrow(() -> new NoSuchElementException("No workflow instance " + instanceId + "."));
-        if (status.equals("COMPLETED") || status.equals("FAILED") || status.equals("CANCELLED")) {
-            throw new StateConflictException("Instance " + instanceId + " is already " + status + ".");
+        if (row.status().equals("COMPLETED") || row.status().equals("FAILED") || row.status().equals("CANCELLED")) {
+            throw new StateConflictException("Instance " + instanceId + " is already " + row.status() + ".");
+        }
+        if (row.compensatingFor() != null) {
+            throw new StateConflictException("Instance " + instanceId + " is already stopping: it is undoing its completed steps.");
+        }
+        if (row.cancelRequested()) {
+            return false; // asked before; still waiting for the running step
         }
         Instant now = clock.instant();
-        // Clearing the lease fences out a worker that is mid-step: its next checkpoint is refused.
-        jdbc.sql("""
-                        update workflow_instances set status = 'CANCELLED', lease_token = null, lease_owner = null, due_at = null,
-                               completed_at = ?, updated_at = ? where id = ?""")
-                .params(ts(now), ts(now), instanceId).update();
-        jdbc.sql("update approvals set status = 'CANCELLED', decided_at = ? where instance_id = ? and status = 'PENDING'")
-                .params(ts(now), instanceId).update();
-        String step = jdbc.sql("select current_step from workflow_instances where id = ?").param(instanceId)
-                .query(String.class).single();
-        history(jdbc, instanceId, step, "CANCELLED", reason, now);
+        if (row.status().equals("RUNNING")) {
+            jdbc.sql("update workflow_instances set cancel_requested = true, updated_at = ? where id = ?")
+                    .params(ts(now), instanceId).update();
+            history(jdbc, instanceId, row.currentStep(), "CANCEL_REQUESTED",
+                    reason + "; takes effect when the running step finishes", now);
+            return false;
+        }
+        InstanceRuntime.stop(jdbc, instanceId, "CANCELLED", reason, null, now);
+        return true;
     }
 
     private void lockInstance(UUID id) {

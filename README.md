@@ -361,6 +361,8 @@ curl -s localhost:8090/api/v1/instances -H "Authorization: Bearer $KEY"
   - `wait`: pauses for a `duration`.
   - `branch`: picks the first case whose conditions hold, else `otherwise`.
   - `ledger.reverse`: reverses the transaction that started the workflow.
+  - `ledger.transfer`: moves `amount` from the `debit` to the `credit` account (in `currency`, by default the event's). Each field is a fixed `{"value": …}` or `{"path": "/…"}` read from the event. If the workflow later fails or is cancelled, the transfer is undone (see [Sagas](#sagas-undoing-completed-steps)).
+  - `fail`: stops the workflow as `FAILED` with a `reason`, undoing its transfers first.
   - `end`: finishes the workflow.
 - **Conditions** test the event's payload by JSON Pointer with `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in` and `exists`. They are not an expression language: tenants can compare values but never run code. Numbers compare by value; a missing field fails every test except `exists: false`.
 - **Validation** reports every problem at once, each with its path (`steps[0].on.rejected: is required`):
@@ -388,6 +390,16 @@ The offset is committed only after that transaction commits (`ack-mode: record`)
 | Database unavailable | Retried with exponential backoff (up to 30 s apart) for as long as it takes. The partition waits, so order is kept and nothing is lost |
 | Anything else (a bug) | Three tries, then the dead-letter topic, so one bad event can't stall the engine |
 
+Once the cause is fixed, the operator replays parked records:
+
+```bash
+curl -s localhost:8090/admin/dead-letters -H 'X-Admin-Token: …'                        # newest first: why each was parked, how often replayed
+curl -s -X POST localhost:8090/admin/dead-letters/0/17/replay -H 'X-Admin-Token: …'    # one record (force=true to replay it again)
+curl -s -X POST localhost:8090/admin/dead-letters/replay -H 'X-Admin-Token: …'         # every record never replayed
+```
+
+A replay republishes the original value to its original topic with its original key, so it lands on its aggregate's partition. Every replay is logged in `dead_letter_replays`. Replaying is always safe: the inbox ignores an event it has already processed, so a record replayed twice starts its workflows once. A record that is still broken is simply parked again.
+
 ### Running instances
 
 Engine nodes share nothing but the database. Each instance row says when it is next due (`due_at`) and what state it is in:
@@ -397,9 +409,15 @@ Engine nodes share nothing but the database. Each instance row says when it is n
 | `PENDING` | Ready to run its current step at `due_at`: now, after a timer, or after a retry backoff |
 | `WAITING` | Waiting for an approval decision; `due_at` is the timeout |
 | `RUNNING` | Leased by one worker until `due_at` |
+| `COMPENSATING` | Failed or cancelled, and undoing its completed transfers before it ends |
 | `COMPLETED`, `FAILED`, `CANCELLED` | Finished |
 
-- **Claiming:** every 500 ms a node claims as many due instances as it has free workers with `UPDATE … FROM (SELECT … FOR UPDATE SKIP LOCKED)`, which sets `status = RUNNING`, a fresh `lease_token` and a 60 s lease. Nodes never block each other and never claim the same row.
+- **Claiming:** every 500 ms a node claims as many due instances as it has free workers, in one short transaction:
+  1. It locks the rows of the tenants that have due work, with `FOR NO KEY UPDATE SKIP LOCKED`. Claims for one tenant therefore never overlap, and a tenant another node is claiming for right now is skipped, not waited for.
+  2. Each tenant gets its free slots: its quota (`max_concurrent`, default 10) minus its live leases. **The quota is exact across any number of nodes.**
+  3. It deals round-robin: every tenant's oldest due instance, then every tenant's second, and so on. **A tenant with 10,000 due instances gets the same turn as one with 2**, where plain oldest-first would starve the second.
+  4. It leases them with `UPDATE … FROM (SELECT … FOR UPDATE SKIP LOCKED)`: `status = RUNNING`, a fresh `lease_token`, a 60 s lease.
+- **A race the tests caught:** step 2 originally counted live leases in the same statement that took the tenant locks. Under `READ COMMITTED` that statement's snapshot predates the lock, so a claim that committed in between was invisible and the quota overran: 6 running instead of 3. Counting in a separate statement after the lock fixed it. The eight-engine quota test now runs ten times per build.
 - **Checkpoints:** an instance runs step after step until it must wait, retry, fail or finish, and the result of every step is written in its own transaction. A crash repeats at most the step that was in progress, and every step is safe to repeat.
 - **Fencing:** every checkpoint locks the row and checks that it is still `RUNNING` with *this worker's* `lease_token`. If a worker stalls past its lease, another worker claims the instance (history: `RECOVERED`, naming the previous owner), and the stale worker's writes are refused rather than applied twice.
 - **Retries:** a failing step is retried after 1 s, 2 s, 4 s … (capped at 5 min, or the ledger's `Retry-After`), and fails the instance after 6 attempts, with the error kept in `lastError`.
@@ -417,13 +435,38 @@ curl -s -X POST localhost:8090/api/v1/approvals/$ID/decision -H "Authorization: 
 - A decision and the step's own "now wait" checkpoint both lock the instance row first, so a decision that arrives while the step is running still wakes the instance. A second decision is a `409`.
 - An undecided approval expires at its timeout and takes the `timeout` path.
 
+### Sagas: undoing completed steps
+
+```json
+"steps": [
+  { "id": "hold",    "type": "ledger.transfer", "debit": { "value": "<customer>" }, "credit": { "value": "<suspense>" },
+    "amount": { "path": "/entries/0/amountMinorUnits" }, "next": "review" },
+  { "id": "review",  "type": "approval", "timeout": "P1D",
+    "on": { "approved": "release", "rejected": "refuse", "timeout": "refuse" } },
+  { "id": "release", "type": "ledger.transfer", "debit": { "value": "<suspense>" }, "credit": { "value": "<payee>" },
+    "amount": { "path": "/entries/0/amountMinorUnits" }, "next": "done" },
+  { "id": "refuse",  "type": "fail", "reason": "rejected in review" },
+  { "id": "done",    "type": "end" }
+]
+```
+
+- When a `ledger.transfer` completes, the checkpoint that records it also records its undo in `compensations`. **A step's effect is registered for undoing if and only if the step counted.**
+- An instance stops when a step fails for good, retries run out, a `fail` step is reached, or someone cancels it. If it has transfers to undo, it goes `COMPENSATING` instead of ending, and reverses them newest first:
+  - Each reversal is retried with backoff like any step, with its own idempotency key (`instanceId:stepId:compensate`).
+  - A transaction that is already reversed counts as undone.
+  - Then the instance ends as `FAILED` or `CANCELLED`, and `lastError` keeps the reason it stopped.
+- If the ledger refuses a reversal, the instance ends `FAILED` with `COMPENSATION_FAILED` in its timeline, saying how many steps are left for an operator. A saga can't always undo itself, and it says so instead of hiding it.
+- **Cancelling mid-step:** if a worker is running a step when the cancel arrives, the cancel is only recorded (`202`, `cancelRequested: true`). The worker's next checkpoint writes the step's result, including a transfer it just made, and then applies the cancel. So the transfer is undone too. Taking the lease away at once would have lost track of it.
+
+Live run against the real ledger: a customer holding £1,000.00 pays £10.00, which starts the workflow. `hold` moves £25.00 to suspense (customer £965.00), and a reviewer rejects. The timeline then reads `COMPENSATING → UNDONE hold → COMPENSATED → FAILED`, with the customer back at £990.00 and suspense at £0.00.
+
 ### Calling the ledger
 
-`ledger.reverse` calls `POST /api/v1/transactions/{id}/reverse` with an `Idempotency-Key` derived from the instance and step (`UUID.nameUUIDFromBytes(instanceId:stepId)`), so a step repeated after a crash replays the first reversal instead of making a second.
+`ledger.reverse` calls `POST /api/v1/transactions/{id}/reversals`, and `ledger.transfer` calls `POST /api/v1/transfers`. Both send an `Idempotency-Key` derived from the instance and step (`UUID.nameUUIDFromBytes(instanceId:stepId)`), so a step repeated after a crash replays the ledger's first answer instead of posting twice.
 
 | Ledger answer | Outcome |
 |---|---|
-| `201`, or a replay of the same key | Reversed; next step |
+| `201`, or a replay of the same key | Posted; next step |
 | `409`, and the transaction is already `REVERSED` | Done already; next step |
 | Any other `409` or `4xx` | The instance fails with the ledger's reason |
 | `401` | Token dropped, retried at once with a fresh one |
@@ -431,18 +474,34 @@ curl -s -X POST localhost:8090/api/v1/approvals/$ID/decision -H "Authorization: 
 
 ### Instance API
 
-- `GET /api/v1/instances/{id}`: status, current step, `dueAt`, `attempts`, `lastError`, `completedAt`.
-- `GET /api/v1/instances/{id}/history`: the append-only timeline (`STARTED`, `STEP_COMPLETED`, `TIMER_SET`, `WAITING`, `APPROVAL_DECIDED`, `RETRY_SCHEDULED`, `RECOVERED`, `COMPLETED`, `FAILED`, `CANCELLED`).
-- `POST /api/v1/instances/{id}/cancel`: cancels a running or waiting instance and its pending approvals; `409` once finished.
+- `GET /api/v1/instances/{id}`: status, current step, `dueAt`, `attempts`, `lastError`, `cancelRequested`, `completedAt`.
+- `GET /api/v1/instances/{id}/history`: the append-only timeline (`STARTED`, `STEP_COMPLETED`, `TIMER_SET`, `WAITING`, `APPROVAL_DECIDED`, `RETRY_SCHEDULED`, `RECOVERED`, `CANCEL_REQUESTED`, `COMPENSATING`, `UNDONE`, `COMPENSATED`, `COMPENSATION_FAILED`, `COMPLETED`, `FAILED`, `CANCELLED`).
+- `POST /api/v1/instances/{id}/cancel`:
+  - `200` if it stopped (or started undoing its transfers) at once.
+  - `202` if a step is running; it stops when that step finishes.
+  - `409` once it has finished or is already compensating.
 
-### Tenants
+### Tenants and row-level security
 
 - Each tenant has an API key (`wf_` plus 256 random bits). Only its SHA-256 is stored, and the key is shown once.
-- Every query is scoped to the caller's tenant: another tenant's definition or instance is a `404`.
-- `/admin/**` (creating tenants) needs the operator's `X-Admin-Token`.
-- Row-level security in Postgres, as a second barrier, comes in Week 3.
+- Every query is scoped to the caller's tenant in the code: another tenant's definition or instance is a `404`.
+- **Postgres enforces the same separation, as a second barrier:**
+  - The service connects as `workflow_app`, a role that owns nothing and has no `BYPASSRLS`. Flyway migrates as the owner, on its own connection.
+  - Every table has a policy. Tables without a tenant column follow their instance: history, compensations, and the ledger events that started one of the tenant's instances.
+  - Each connection checkout sets `workflow.tenant_id` or `workflow.system` from the thread's scope, which is only ever set at a trust boundary:
 
-### Tests (40, real Postgres and Kafka via Testcontainers; the ledger is a local stub server)
+    | Scope | Set by |
+    |---|---|
+    | The tenant | The API key that authenticated the request, or the tenant of the instance a worker runs |
+    | System | Claiming, Kafka intake, operator endpoints |
+
+  - **With no scope, Postgres shows no rows and refuses every write**, so a missed boundary fails closed. Changing scope inside a transaction is refused.
+  - `workflow_app` has no `DELETE` on any table, and no `UPDATE` on definitions or history.
+  - This guards against application bugs (a query missing `where tenant_id = ?`). It doesn't guard against SQL injection, which could set the scope itself; that is the parameterised queries' job.
+- **Quotas:** `PUT /admin/tenants/{id}/quota {"maxConcurrent": 5}`. `GET /admin/tenants` shows each tenant's quota, its running instances and its backlog of due ones.
+- `/admin/**` needs the operator's `X-Admin-Token`.
+
+### Tests (76, real Postgres and Kafka via Testcontainers; the ledger is a local stub server; the application connects as `workflow_app`, so row-level security applies throughout)
 
 - **Conditions and validation:**
   - Every operator, missing and null fields.
@@ -467,6 +526,27 @@ curl -s -X POST localhost:8090/api/v1/approvals/$ID/decision -H "Authorization: 
 - **Concurrency** (`EngineConcurrencyIntegrationTest`):
   - **8 engines race for 100 instances:** each runs exactly once, and no lease is left behind.
   - **A worker dies holding a lease:** nobody else runs the instance until the lease expires; then another worker finishes it (`RECOVERED` in its history), and every later write from the dead worker is refused.
+- **Row-level security** (`TenancyIntegrationTest`), using deliberately careless SQL with no tenant filter:
+  - A tenant scope sees only its own instances, approvals, definitions, tenant row, history and events.
+  - It can't update another tenant's rows (0 rows) or insert into another tenant (a policy violation).
+  - No scope sees nothing and writes nothing; the app role can't delete even as system; scope can't change inside a transaction.
+- **Quotas and fairness** (`QuotaAndFairnessIntegrationTest`):
+  - **8 engines claiming at once never lease more than a tenant's quota.** Repeated 10 times, because it caught a real snapshot race.
+  - A noisy tenant with 30 due instances and a quiet one with 3 split a batch of 6 evenly.
+  - The quota admin API.
+- **Sagas** (`SagaIntegrationTest`):
+  - Rejected → the hold is undone with its own key → `FAILED`. Steps are undone newest first.
+  - A refused transfer has nothing to undo. Compensation retries until the ledger is back; a refused compensation is left for an operator.
+  - Cancelling while waiting undoes the hold. **A cancel arriving mid-step waits for the step, so its transfer is undone too.**
+  - Values come from the event; transfer and fail steps are validated.
+- **Crash recovery** (`CrashRecoveryIntegrationTest`): the "process" dies (an `Error` nothing catches) at three points. In each case another worker takes over after the lease and the ledger posts each effect once:
+  - after the ledger posted a transfer, before the checkpoint: the step reruns with the same key and the ledger replays it;
+  - inside the checkpoint transaction: none of the step's update, compensation record or history line survives;
+  - mid-compensation: each step is still undone exactly once.
+- **Dead letters** (`DeadLetterIntegrationTest`, real Kafka):
+  - A parked event is listed with its reason, then replayed and processed once.
+  - A second replay is refused without `force`, and harmless with it.
+  - A still-broken record is parked again; replay-all skips what was already replayed; the endpoints are operator-only.
 - **Ledger side** (`KafkaOutboxIntegrationTest`, real Kafka):
   - The envelope, key and headers.
   - Events about one aggregate share a partition, in order.
@@ -518,7 +598,7 @@ cd frontend && npm test           # money, API error, session and rate-limit hea
 
 - [x] **Week 1:** Kafka (KRaft) in Compose; the ledger's outbox relay publishes to `ledger.events` (ack before marking published, keyed by aggregate); a workflow service with its own Postgres; tenants with API keys; versioned, strictly validated JSON definitions; exactly-once instance creation from at-least-once delivery (inbox plus unique constraint); a dead-letter topic
 - [x] **Week 2:** the execution engine: durable steps claimed with `SKIP LOCKED`, leases fenced by token, approvals, timers, branches, retries with backoff, calling the ledger (reversal with an idempotency key), instance history and cancel
-- [ ] **Week 3:** Postgres row-level security per tenant, per-tenant quotas and fair scheduling, compensation (sagas), dead-letter replay, crash-recovery tests
+- [x] **Week 3:** Postgres row-level security per tenant (a non-owner app role, fail-closed scopes), exact per-tenant concurrency quotas and round-robin fair claiming, sagas (`ledger.transfer` undone newest first on failure or cancel, cancel-at-checkpoint), dead-letter listing and replay, crash-recovery tests
 - [ ] **Week 4:** portal pages (instance timeline, approval inbox), metrics, load test
 
 ### Gateway

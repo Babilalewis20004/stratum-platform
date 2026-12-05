@@ -21,13 +21,23 @@ public class Api {
         this.port = port;
     }
 
+    public record Tenant(java.util.UUID id, String apiKey) {}
+
     /** Creates a tenant and returns its API key. */
     public String tenant(String name) {
-        Response r = send("POST", "/admin/tenants", "{\"name\": \"" + name + "\"}", "X-Admin-Token", ADMIN_TOKEN);
+        return createTenant(name).apiKey();
+    }
+
+    public Tenant createTenant(String name) {
+        Response r = admin("POST", "/admin/tenants", "{\"name\": \"" + name + "\"}");
         if (r.status() != 201) {
             throw new IllegalStateException("tenant creation failed: " + r.status() + " " + r.raw().body());
         }
-        return r.body().get("apiKey").asString();
+        return new Tenant(java.util.UUID.fromString(r.body().get("id").asString()), r.body().get("apiKey").asString());
+    }
+
+    public Response admin(String method, String path, String body) {
+        return send(method, path, body, "X-Admin-Token", ADMIN_TOKEN);
     }
 
     public Response get(String path, String apiKey) {

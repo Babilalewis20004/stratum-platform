@@ -4,12 +4,16 @@ import static com.workflow.engine.InstanceRuntime.history;
 import static com.workflow.engine.InstanceRuntime.truncate;
 import static com.workflow.engine.InstanceRuntime.ts;
 
+import com.workflow.db.DbScope;
+import com.workflow.engine.InstanceRuntime.Checkpointed;
 import com.workflow.engine.InstanceRuntime.Claimed;
+import com.workflow.engine.InstanceRuntime.Compensation;
 import java.net.InetAddress;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -17,6 +21,7 @@ import java.util.concurrent.Semaphore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 /**
@@ -27,6 +32,10 @@ import org.springframework.stereotype.Component;
  * <p>An instance runs step after step in one claim until it must wait (a timer, an approval),
  * retry, fail or finish, checkpointing after every step. A crash therefore repeats at most the
  * step that was in progress, and steps are written to be safe to repeat.
+ *
+ * <p><b>Sagas.</b> Steps with effects that can be undone (ledger transfers) record how in the
+ * same checkpoint. If the instance then fails or is cancelled, it compensates: undoes those
+ * steps newest first, each retried like any step, and only then ends.
  */
 @Component
 public class Engine implements DisposableBean {
@@ -77,8 +86,8 @@ public class Engine implements DisposableBean {
     }
 
     /**
-     * Runs everything due now on the calling thread, until nothing is due. For tests and tools:
-     * deterministic, and with a fixed clock, finite.
+     * Runs everything due now on the calling thread, until nothing more can be claimed. For tests
+     * and tools: deterministic, and with a fixed clock, finite.
      */
     public int runDue() {
         int total = 0;
@@ -93,8 +102,24 @@ public class Engine implements DisposableBean {
         }
     }
 
-    /** Runs one claimed instance until it waits or ends. */
+    /**
+     * Runs one claimed instance until it waits or ends, in its tenant's database scope: the
+     * steps and checkpoints of one tenant's workflow can't read or write another tenant's rows.
+     */
     public void run(Claimed claimed) {
+        DbScope.asTenant(claimed.tenantId(), () -> {
+            if (claimed.compensatingFor() != null) {
+                compensate(claimed);
+            } else if (claimed.cancelRequested()) {
+                // Cancelled while its previous worker held it: stop before running anything.
+                runtime.checkpoint(claimed, jdbc -> {});
+            } else {
+                forward(claimed);
+            }
+        });
+    }
+
+    private void forward(Claimed claimed) {
         Claimed c = claimed;
         for (int i = 0; i < props.maxStepsPerClaim(); i++) {
             Instant now = clock.instant();
@@ -109,30 +134,37 @@ public class Engine implements DisposableBean {
             }
             Claimed current = c;
             String step = c.currentStep();
-            boolean held;
+            Checkpointed result;
             switch (outcome) {
                 case Outcome.Advance a -> {
-                    held = runtime.checkpoint(current, jdbc -> {
+                    result = runtime.checkpoint(current, jdbc -> {
                         jdbc.sql("""
                                         update workflow_instances set current_step = ?, step_entered_at = ?, attempts = 0,
                                                last_error = null, updated_at = ? where id = ?""")
                                 .params(a.next(), ts(now), ts(now), current.id()).update();
+                        if (a.undo() != null) {
+                            InstanceRuntime.recordCompensation(jdbc, current.id(), step, a.undo(), now);
+                        }
                         history(jdbc, current.id(), step, "STEP_COMPLETED", a.note() + " -> " + a.next(), now);
                     });
-                    if (held) {
+                    if (result == Checkpointed.HELD) {
                         c = c.advancedTo(a.next(), now);
                         continue;
                     }
                 }
-                case Outcome.Complete done -> held = finish(current, "COMPLETED", step, "COMPLETED", null, now);
-                case Outcome.Fail f -> held = finish(current, "FAILED", step, "FAILED", f.error(), now);
-                case Outcome.Sleep s -> held = runtime.checkpoint(current, jdbc -> {
+                case Outcome.Complete done -> result = runtime.checkpoint(current, jdbc -> {
+                    end(jdbc, current.id(), "COMPLETED", now);
+                    history(jdbc, current.id(), step, "COMPLETED", null, now);
+                });
+                case Outcome.Fail f -> result = runtime.checkpoint(current,
+                        jdbc -> InstanceRuntime.stop(jdbc, current.id(), "FAILED", f.error(), f.error(), now));
+                case Outcome.Sleep s -> result = runtime.checkpoint(current, jdbc -> {
                     release(jdbc, current.id(), "PENDING", s.until(), now);
                     if (s.note() != null) {
                         history(jdbc, current.id(), step, "TIMER_SET", s.note(), now);
                     }
                 });
-                case Outcome.Await w -> held = runtime.checkpoint(current, jdbc -> {
+                case Outcome.Await w -> result = runtime.checkpoint(current, jdbc -> {
                     // Under the row lock: a decision that arrived while this step ran wakes it now.
                     boolean decided = jdbc.sql("select exists (select 1 from approvals where instance_id = ? and step_id = ? and status <> 'PENDING')")
                             .params(current.id(), step).query(Boolean.class).single();
@@ -141,48 +173,128 @@ public class Engine implements DisposableBean {
                         history(jdbc, current.id(), step, "WAITING", w.note(), now);
                     }
                 });
-                case Outcome.Retry r -> {
-                    int failures = current.attempts() + 1;
-                    if (failures >= props.maxAttempts()) {
-                        held = finish(current, "FAILED", step, "FAILED",
-                                "gave up after " + failures + " attempts: " + r.error(), now);
-                    } else {
-                        Duration delay = r.after() != null ? r.after() : props.backoff(failures);
-                        Instant at = now.plus(delay);
-                        held = runtime.checkpoint(current, jdbc -> {
-                            jdbc.sql("update workflow_instances set attempts = ?, last_error = ? where id = ?")
-                                    .params(failures, truncate(r.error()), current.id()).update();
-                            release(jdbc, current.id(), "PENDING", at, now);
-                            history(jdbc, current.id(), step, "RETRY_SCHEDULED",
-                                    "attempt " + failures + " failed: " + r.error() + "; next try at " + at, now);
-                        });
-                    }
-                }
+                case Outcome.Retry r -> result = retry(current, step, r.error(), r.after(), now, false);
             }
-            if (!held) {
-                log.warn("Lost the lease on instance {} (step {}): another worker took over; discarding this result",
-                        c.id(), c.currentStep());
+            if (result == Checkpointed.LOST) {
+                lost(c);
             }
             return;
         }
-        // Many steps in one claim: hand it back so other instances get a turn.
-        Claimed current = c;
-        Instant now = clock.instant();
-        runtime.checkpoint(current, jdbc -> release(jdbc, current.id(), "PENDING", now, now));
+        yieldTurn(c);
     }
 
-    private boolean finish(Claimed c, String status, String step, String kind, String error, Instant now) {
+    /** Undoes completed steps newest first, then ends the instance as it was going to end. */
+    private void compensate(Claimed claimed) {
+        Claimed c = claimed;
+        for (int i = 0; i < props.maxStepsPerClaim(); i++) {
+            Instant now = clock.instant();
+            Optional<Compensation> next = runtime.nextCompensation(c);
+            Claimed current = c;
+            String step = c.currentStep();
+            if (next.isEmpty()) {
+                Checkpointed result = runtime.checkpoint(current, jdbc -> {
+                    history(jdbc, current.id(), step, "COMPENSATED", "every completed step was undone", now);
+                    end(jdbc, current.id(), current.compensatingFor(), now);
+                    history(jdbc, current.id(), step, current.compensatingFor(), "after compensation", now);
+                });
+                if (result == Checkpointed.LOST) {
+                    lost(c);
+                }
+                return;
+            }
+            Compensation undo = next.get();
+            Outcome.Compensated outcome;
+            try {
+                outcome = steps.compensate(c, undo.stepId(), undo.action(), undo.transactionId());
+            } catch (RuntimeException e) {
+                log.warn("Compensating step {} of instance {} threw", undo.stepId(), c.id(), e);
+                outcome = new Outcome.Compensated.Retry(e.getClass().getSimpleName() + ": " + e.getMessage(), null);
+            }
+            Checkpointed result;
+            switch (outcome) {
+                case Outcome.Compensated.Done d -> {
+                    result = runtime.checkpoint(current, jdbc -> {
+                        jdbc.sql("update compensations set status = 'DONE', done_at = ? where id = ?")
+                                .params(ts(now), undo.id()).update();
+                        jdbc.sql("update workflow_instances set attempts = 0, updated_at = ? where id = ?")
+                                .params(ts(now), current.id()).update();
+                        history(jdbc, current.id(), undo.stepId(), "UNDONE", d.note(), now);
+                    });
+                    if (result == Checkpointed.HELD) {
+                        c = c.withAttempts(0);
+                        continue;
+                    }
+                }
+                case Outcome.Compensated.Retry r ->
+                        result = retry(current, undo.stepId(), "undoing " + undo.stepId() + ": " + r.error(), r.after(), now, true);
+                case Outcome.Compensated.Stuck s -> result = runtime.checkpoint(current, jdbc -> stuck(jdbc, current, undo, s.error(), now));
+            }
+            if (result == Checkpointed.LOST) {
+                lost(c);
+            }
+            return;
+        }
+        yieldTurn(c);
+    }
+
+    /**
+     * Schedules another attempt with exponential backoff, or gives up. Giving up on a forward step
+     * fails the instance (compensating first); giving up on a compensation leaves it for a person.
+     */
+    private Checkpointed retry(Claimed c, String step, String error, Duration after, Instant now, boolean compensating) {
+        int failures = c.attempts() + 1;
+        if (failures >= props.maxAttempts()) {
+            String gaveUp = "gave up after " + failures + " attempts: " + error;
+            return runtime.checkpoint(c, jdbc -> {
+                if (compensating) {
+                    stuck(jdbc, c, null, gaveUp, now);
+                } else {
+                    InstanceRuntime.stop(jdbc, c.id(), "FAILED", gaveUp, gaveUp, now);
+                }
+            });
+        }
+        Duration delay = after != null ? after : props.backoff(failures);
+        Instant at = now.plus(delay);
         return runtime.checkpoint(c, jdbc -> {
-            jdbc.sql("""
-                            update workflow_instances set status = ?, lease_token = null, lease_owner = null, due_at = null,
-                                   last_error = coalesce(?, last_error), completed_at = ?, updated_at = ? where id = ?""")
-                    .params(status, truncate(error), ts(now), ts(now), c.id()).update();
-            history(jdbc, c.id(), step, kind, error, now);
+            // While compensating, last_error keeps the failure that started it.
+            jdbc.sql("update workflow_instances set attempts = ?, last_error = case when ? then last_error else ? end where id = ?")
+                    .params(failures, compensating, truncate(error), c.id()).update();
+            release(jdbc, c.id(), "PENDING", at, now);
+            history(jdbc, c.id(), step, "RETRY_SCHEDULED", "attempt " + failures + " failed: " + error + "; next try at " + at, now);
         });
     }
 
-    private static void release(org.springframework.jdbc.core.simple.JdbcClient jdbc, UUID id, String status, Instant dueAt,
-            Instant now) {
+    /** A compensation that can't be done automatically: FAILED, and the timeline says what is left. */
+    private static void stuck(JdbcClient jdbc, Claimed c, Compensation undo, String error, Instant now) {
+        long left = jdbc.sql("select count(*) from compensations where instance_id = ? and status = 'RECORDED'")
+                .param(c.id()).query(Long.class).single();
+        String detail = error + "; " + left + " step" + (left == 1 ? "" : "s")
+                + " not undone: needs an operator";
+        jdbc.sql("update workflow_instances set last_error = ? where id = ?")
+                .params(truncate("compensation failed: " + detail), c.id()).update();
+        end(jdbc, c.id(), "FAILED", now);
+        history(jdbc, c.id(), undo == null ? c.currentStep() : undo.stepId(), "COMPENSATION_FAILED", detail, now);
+    }
+
+    private void lost(Claimed c) {
+        log.warn("Lost the lease on instance {} (step {}): another worker took over; discarding this result",
+                c.id(), c.currentStep());
+    }
+
+    /** Many steps in one claim: hand it back so other instances get a turn. */
+    private void yieldTurn(Claimed c) {
+        Instant now = clock.instant();
+        runtime.checkpoint(c, jdbc -> release(jdbc, c.id(), "PENDING", now, now));
+    }
+
+    private static void end(JdbcClient jdbc, UUID id, String status, Instant now) {
+        jdbc.sql("""
+                        update workflow_instances set status = ?, lease_token = null, lease_owner = null, due_at = null,
+                               completed_at = ?, updated_at = ? where id = ?""")
+                .params(status, ts(now), ts(now), id).update();
+    }
+
+    private static void release(JdbcClient jdbc, UUID id, String status, Instant dueAt, Instant now) {
         jdbc.sql("""
                         update workflow_instances set status = ?, due_at = ?, lease_token = null, lease_owner = null,
                                updated_at = ? where id = ?""")
