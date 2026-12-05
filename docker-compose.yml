@@ -149,6 +149,43 @@ services:
       app:
         condition: service_started
 
+  # The labelling platform: its own database too.
+  labelling-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: labelling
+      POSTGRES_USER: labelling
+      POSTGRES_PASSWORD: labelling
+    ports:
+      - "5434:5432"
+    volumes:
+      - labellingdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U labelling -d labelling"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  labelling:
+    build: ./labelling
+    environment:
+      DB_URL: jdbc:postgresql://labelling-db:5432/labelling
+      DB_USER: labelling
+      DB_PASSWORD: labelling
+      # The service connects as this role (created by the migrations): it can't delete anything
+      # or rewrite an item's text or a project's labels.
+      DB_APP_USER: labelling_app
+      DB_APP_PASSWORD: labelling_app
+      # Development value only: /admin accepts it in X-Admin-Token, or the ledger's OPERATOR token.
+      LABELLING_ADMIN_TOKEN: ${LABELLING_ADMIN_TOKEN:-dev-only-admin-token-change-me}
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-0123456789abcdef}
+    ports:
+      - "8095:8095"
+      - "8096:8096"   # labelling management: /actuator/health, /actuator/prometheus (never publish in production)
+    depends_on:
+      labelling-db:
+        condition: service_healthy
+
   web:
     build: ./frontend
     ports:
@@ -161,3 +198,4 @@ volumes:
   pgdata:
   kafkadata:
   workflowdata:
+  labellingdata:

@@ -616,12 +616,81 @@ At a sustainable rate, a transfer's workflow finishes about 1.3 s after the ledg
   - Events about one aggregate share a partition, in order.
   - With the broker down, the row stays unpublished and the batch stops.
 
+## Data-labelling platform (`labelling/`)
+
+People label text: one label per item (**classification**) or labelled spans in it (**spans**, for named entities, say). Every item is annotated independently by several labellers (the project's **overlap**), because the point of the platform is labels you can trust and measure. Agreement statistics, gold questions and Dawid-Skene come in weeks 2 and 3; week 1 builds the part they depend on: handing out work so that every item gets exactly its overlap of independent annotations, however many people work at once.
+
+The service has its own Postgres (`labelling-db`, host port 5434) and runs on `:8095` (management `:8096`).
+
+```bash
+H='X-Admin-Token: dev-only-admin-token-change-me'   # or: Authorization: Bearer <ledger OPERATOR token>
+
+# a project: the label schema is fixed at creation
+curl -XPOST localhost:8095/admin/projects -H "$H" -H 'Content-Type: application/json' \
+  -d '{"name": "ner", "kind": "SPANS", "labels": ["PER", "LOC"], "overlap": 3}'
+# items, as JSON lines; importing the same file twice adds nothing
+curl -XPOST localhost:8095/admin/projects/$PROJECT/items -H "$H" -H 'Content-Type: application/x-ndjson' \
+  --data-binary @items.jsonl          # {"externalId": "s1", "text": "Ada Lovelace worked in London"}
+# a labeller (the lb_ key is shown once)
+curl -XPOST localhost:8095/admin/labellers -H "$H" -H 'Content-Type: application/json' -d '{"name": "ana"}'
+
+# the labeller's loop
+curl -XPOST localhost:8095/api/v1/projects/$PROJECT/tasks/next -H "Authorization: Bearer $KEY"   # 200 task, or 204: nothing left for you
+curl -XPOST localhost:8095/api/v1/tasks/$ASSIGNMENT/annotation -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"leaseToken": "…", "annotation": {"spans": [{"start": 0, "end": 12, "label": "PER"}]}}'      # 201
+curl -XPOST localhost:8095/api/v1/tasks/$ASSIGNMENT/release -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' -d '{"leaseToken": "…"}'                                     # skip it: 204
+```
+
+### Projects, items and annotations
+
+- **The schema is fixed** when the project is created (2–50 labels, overlap 1–10). Changing labels halfway would make earlier and later annotations incomparable; the app's database role can't update them at all.
+- **Imports are all or nothing.** Every bad line is reported at once (`line 4: externalId 'ok1' appears earlier in the file`), and if any line is bad nothing is imported. A line whose `externalId` is already in the project with the same text is counted as `alreadyPresent`; with a different text it is an error, never a silent overwrite.
+- **Annotations are validated strictly:** a label must be one of the project's; spans use UTF-16 offsets (what a browser's `Selection` gives), stay inside the text, are non-empty, may touch but not overlap, may not split an emoji in two, and number at most 200. Unknown fields are errors (a misspelled `lable` isn't ignored). Spans are stored sorted, so equal answers compare equal, which week 2's agreement statistics need.
+
+### Handing out work: leases
+
+Each (item, labeller) pair has at most one **assignment**: `LEASED` (theirs until the lease ends, 10 minutes by default), `SUBMITTED`, `RELEASED` (skipped: never offered to them again) or `EXPIRED`.
+
+- **Oldest items first, and items in progress are passed over.** Candidates are locked with `FOR NO KEY UPDATE SKIP LOCKED`, and the free slots are counted again *after* the lock, in a fresh statement. Counting in the same statement would use a snapshot taken before the lock was granted, which is how two labellers could both see the last slot.
+- **"Nothing left" is only said when it's true.** `SKIP LOCKED` can find nothing while items still have room, if they're all locked by other requests at that moment. The concurrency test caught this: labellers were told they were done with 3–11 of 120 annotations still missing. Now, when the quick attempt finds nothing, the service checks without locks whether anything is still eligible; if so it tries again in a new transaction that *waits* for the locks, oldest item first, so two waiting requests can't deadlock.
+- **One live task per labeller per project.** Asking again (a reload, a second tab) returns the same task; concurrent requests from one labeller are serialised by a transaction-scoped advisory lock.
+- **Expired leases.** A lease that runs out keeps its slot until someone else needs it: then it is marked `EXPIRED` and the slot is reused, and the late submission is refused (`409 lease-expired`). If nobody needed the slot, the late submission is accepted.
+- **Fenced by token.** Retaking an expired task issues a new lease token; the old one stops working (`409 stale-lease`). Submitting the same answer again returns the stored annotation (a retry after a lost response is harmless); a different answer is `409 already-submitted`.
+
+### Invariants in the database
+
+These hold whatever the service does, checked by tests that bypass it with raw SQL:
+
+| Rule | How |
+|---|---|
+| An item never gets more annotations than its overlap | `BEFORE INSERT` trigger on `annotations`: locks the item row, counts, raises `check_violation` |
+| A labeller annotates an item once | `UNIQUE (item_id, labeller_id)` on assignments and annotations |
+| Annotations never change | `BEFORE UPDATE OR DELETE` trigger, which applies to the table's owner too |
+| The service can't delete or rewrite | it connects as `labelling_app`: no `DELETE` anywhere, no `UPDATE` of item text or project labels |
+| Importing twice adds nothing | `UNIQUE (project_id, external_id)` |
+
+### Who may do what
+
+- **Operators** (`/admin/**`): the ledger's `OPERATOR` JWT (same secret and issuer as the ledger), or `X-Admin-Token`. Other roles get `403`; forged tokens `401`.
+- **Labellers** (`/api/**`): their own `lb_` key, stored only as a SHA-256 hash. A labeller can't see or submit someone else's task (`404`), and a labeller key doesn't open `/admin`.
+
+### Tests (36, real Postgres via Testcontainers; the service connects as `labelling_app`)
+
+- **Validation** (`AnnotationValidatorTest`): labels, unknown fields, sorting, empty spans, bounds, overlap and touching, surrogate pairs, every problem reported at once, the span limit.
+- **Projects and imports** (`ProjectApiIntegrationTest`): operator and labeller auth, keys stored as hashes, schema validation, idempotent imports, an import with any bad line imports nothing and lists every problem, the app role can't delete or rewrite.
+- **A task's life** (`TaskIntegrationTest`, time moved by a test clock): completion at the overlap, asking again, the last slot, skipping, expiry and the refused late submission, the accepted late submission, new tokens on retake, idempotent resubmission, invalid annotations keep the lease, others' tasks, oldest first, spans; and the database refusing an extra annotation and any change to one.
+- **Concurrency** (`TaskConcurrencyIntegrationTest`):
+  - **12 labellers race through 40 items with overlap 3, over HTTP:** exactly 120 annotations, 3 different labellers per item, every item `COMPLETE`, no lease left behind. Repeated 3 times; it caught the premature "nothing left".
+  - One labeller asking 8 times at once holds one lease.
+
 ## Tests
 
 ```bash
 cd backend && ./gradlew build     # needs Docker running (Testcontainers)
 cd gateway && ./gradlew build     # Redis via Testcontainers
 cd workflow && ./gradlew build    # Postgres and Kafka via Testcontainers
+cd labelling && ./gradlew build   # Postgres via Testcontainers
 cd frontend && npm test           # money, API error, session and rate-limit header unit tests
 ```
 
@@ -671,3 +740,10 @@ cd frontend && npm test           # money, API error, session and rate-limit hea
 - [x] **Week 2:** sliding-window limiter (mixed with token buckets in one atomic script), per-route policies (login quota, money, bulk), role-specific limits from JWTs verified at the edge, a global cap, runtime overrides spread by Redis pub/sub
 - [x] **Week 3:** a circuit breaker (after rate limiting, counting only real outages) with per-route timeouts and explained fallbacks, GET retry on connection failure, invalid tokens refused at the edge, end-to-end request IDs (gateway, ledger logs, problem bodies, portal), structured access log
 - [x] **Week 4:** Prometheus metrics (decisions per policy, Redis check and per-route latency histograms, breaker state, fallbacks by reason), a live rate-limit page in the portal, a k6 load test with pass/fail thresholds
+
+### Data-labelling platform
+
+- [x] **Week 1:** a service with its own Postgres; labellers with API keys and operators with the ledger's JWT; projects with a fixed label schema (classification or spans); all-or-nothing JSONL import; leased tasks (`SKIP LOCKED`, recount after the lock, waiting fallback, token fencing, expiry); strictly validated annotations; overlap, one-per-labeller and immutability enforced in the database; Compose and CI
+- [ ] **Week 2:** gold questions and per-labeller accuracy, Krippendorff's alpha (tested against published worked examples), majority vote
+- [ ] **Week 3:** Dawid-Skene tested on simulated labellers, adaptive overlap, disputed items sent to the workflow engine as Kafka events
+- [ ] **Week 4:** paying labellers through ledger transfers, portal pages, metrics, a load test

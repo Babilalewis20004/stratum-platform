@@ -87,6 +87,32 @@ jobs:
           name: workflow-test-report
           path: workflow/build/reports/tests/test
 
+  labelling:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: labelling
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # Unit tests + Postgres (Testcontainers) integration tests, including the many-labeller race.
+      - name: Build and test
+        run: ./gradlew build --console=plain
+
+      - name: Upload test report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: labelling-test-report
+          path: labelling/build/reports/tests/test
+
   frontend:
     runs-on: ubuntu-latest
     defaults:

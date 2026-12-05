@@ -1,0 +1,43 @@
+server:
+  port: ${PORT:8095}
+
+spring:
+  application:
+    name: labelling
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5434/labelling}
+    # The service connects as a role that owns nothing and deletes nothing (created by the migrations).
+    username: ${DB_APP_USER:labelling_app}
+    password: ${DB_APP_PASSWORD:labelling_app}
+  flyway:
+    # Migrations run as the schema owner, on their own connection.
+    user: ${DB_USER:labelling}
+    password: ${DB_PASSWORD:labelling}
+    placeholders:
+      appuser: ${DB_APP_USER:labelling_app}
+      apppassword: ${DB_APP_PASSWORD:labelling_app}
+  mvc:
+    problemdetails:
+      enabled: true
+
+management:
+  # Health and metrics on their own port, which is never exposed publicly.
+  server:
+    port: ${MANAGEMENT_PORT:8096}
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  metrics:
+    tags:
+      application: labelling
+
+labelling:
+  lease: 10m            # how long a labeller holds a task before its slot can go to someone else
+  max-import: 10000
+  # Development value only: scripts send it in X-Admin-Token.
+  admin-token: ${LABELLING_ADMIN_TOKEN:dev-only-admin-token-change-me}
+  # Operators in the portal sign in with the ledger's token (OPERATOR role): its secret and issuer.
+  operator-jwt:
+    secret: ${JWT_SECRET:}
+    issuer: ${JWT_ISSUER:ledger}
