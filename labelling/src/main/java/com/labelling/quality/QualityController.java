@@ -40,6 +40,12 @@ public class QualityController {
         return quality.agreement(id, m);
     }
 
+    /** Dawid-Skene's estimates for a classification project: priors, and each labeller's confusion matrix. */
+    @GetMapping("/dawid-skene")
+    public QualityService.DawidSkeneReport dawidSkene(@PathVariable UUID id) {
+        return quality.dawidSkene(id);
+    }
+
     @GetMapping("/labellers")
     public List<QualityService.LabellerQuality> labellers(@PathVariable UUID id) {
         return quality.labellers(id);

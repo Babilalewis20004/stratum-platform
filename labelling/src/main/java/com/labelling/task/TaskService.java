@@ -1,6 +1,8 @@
 package com.labelling.task;
 
 import com.labelling.LabellingProperties;
+import com.labelling.outbox.Outbox;
+import com.labelling.quality.Votes;
 import com.labelling.project.Project;
 import com.labelling.project.ProjectStore;
 import java.sql.Timestamp;
@@ -19,6 +21,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 /**
  * Hands out items and takes annotations back, so that every item gets exactly its project's
@@ -55,9 +58,11 @@ public class TaskService {
     private final JsonMapper json;
     private final Clock clock;
     private final TransactionTemplate tx;
+    private final Outbox outbox;
 
     public TaskService(JdbcClient jdbc, ProjectStore projects, LabellingProperties props, JsonMapper json, Clock clock,
-            PlatformTransactionManager transactions) {
+            PlatformTransactionManager transactions, Outbox outbox) {
+        this.outbox = outbox;
         this.tx = new TransactionTemplate(transactions);
         this.jdbc = jdbc;
         this.projects = projects;
@@ -89,7 +94,7 @@ public class TaskService {
     /** Without locks: is there an item this labeller could still get? (May be stale; only decides whether to wait.) */
     private boolean anyEligible(Project project, UUID labellerId) {
         return jdbc.sql(CANDIDATES.formatted(""))
-                .params(project.id(), new UUID[0], labellerId, labellerId, ts(clock.instant()), project.overlap(), 1)
+                .params(project.id(), new UUID[0], labellerId, labellerId, ts(clock.instant()), 1)
                 .query(UUID.class).optional().isPresent();
     }
 
@@ -102,7 +107,7 @@ public class TaskService {
                                   and a.status in ('SUBMITTED', 'RELEASED'))
                and (select count(*) from assignments a
                      where a.item_id = i.id and a.labeller_id <> ?
-                       and (a.status = 'SUBMITTED' or (a.status = 'LEASED' and a.leased_until > ?))) < ?
+                       and (a.status = 'SUBMITTED' or (a.status = 'LEASED' and a.leased_until > ?))) < i.required_annotations
              order by i.created_at, i.id
              limit ?
              %s""";
@@ -135,8 +140,7 @@ public class TaskService {
             // Positional parameters: a named one would expand the array into a list. Waiting, one
             // item at a time, so the locks are taken strictly in order.
             List<UUID> candidates = jdbc.sql(CANDIDATES.formatted(skipLocked ? "for no key update of i skip locked" : "for no key update of i"))
-                    .params(projectId, tried.toArray(UUID[]::new), labellerId, labellerId, ts(now), project.overlap(),
-                            skipLocked ? BATCH : 1)
+                    .params(projectId, tried.toArray(UUID[]::new), labellerId, labellerId, ts(now), skipLocked ? BATCH : 1)
                     .query(UUID.class).list();
             if (candidates.isEmpty()) {
                 return Optional.empty();
@@ -194,7 +198,8 @@ public class TaskService {
                         select count(*) from assignments
                          where item_id = ? and labeller_id <> ? and status in ('LEASED', 'SUBMITTED')""")
                 .params(item, labellerId).query(Long.class).single();
-        if (taken >= project.overlap()) {
+        int required = jdbc.sql("select required_annotations from items where id = ?").param(item).query(Integer.class).single();
+        if (taken >= required) {
             return Optional.empty();
         }
         return upsertLease(item, project, labellerId, now);
@@ -263,13 +268,67 @@ public class TaskService {
             jdbc.sql("update items set annotation_count = annotation_count + 1 where id = ?").param(a.itemId()).update();
             return annotationFor(assignmentId);
         }
-        jdbc.sql("""
-                        update items set annotation_count = annotation_count + 1,
-                               status = case when annotation_count + 1 >= ? then 'COMPLETE' else 'OPEN' end,
-                               completed_at = case when annotation_count + 1 >= ? then cast(? as timestamptz) else null end
-                         where id = ?""")
-                .params(project.overlap(), project.overlap(), ts(now), a.itemId()).update();
+        record Counts(int annotationCount, int requiredAnnotations) {}
+        Counts counts = jdbc.sql("update items set annotation_count = annotation_count + 1 where id = ? returning annotation_count, required_annotations")
+                .param(a.itemId()).query(Counts.class).single();
+        if (counts.annotationCount() >= counts.requiredAnnotations()) {
+            settle(project, a.itemId(), counts.requiredAnnotations(), now);
+        }
         return annotationFor(assignmentId);
+    }
+
+    public static final String EVENT_DISPUTED = "labelling.item.disputed";
+
+    /**
+     * An item has the annotations it needs (under its row lock). Without a {@code minAgreement}
+     * it is simply complete. Otherwise its votes decide:
+     * <ul>
+     *   <li>the most popular answer has at least {@code minAgreement} of them (and isn't tied):
+     *       complete;</li>
+     *   <li>it doesn't, and the item may have more: it needs one more annotation, and goes back
+     *       to being handed out;</li>
+     *   <li>it doesn't, at {@code maxOverlap}: disputed. An event for the workflow engine is
+     *       written in this same transaction, so it exists exactly when the dispute does.</li>
+     * </ul>
+     */
+    private void settle(Project project, UUID itemId, int required, Instant now) {
+        Votes votes = null;
+        if (project.minAgreement() != null) {
+            List<JsonNode> payloads = jdbc.sql("select payload::text from annotations where item_id = ? order by created_at, id")
+                    .param(itemId).query(String.class).list().stream().map(p -> (JsonNode) json.readTree(p)).toList();
+            votes = Votes.of(project.kind(), payloads, json);
+            // A small tolerance: 2/3 must reach a minAgreement entered as 0.667, give or take rounding.
+            boolean agreed = !votes.tie() && votes.agreement() >= project.minAgreement() - 1e-9;
+            if (!agreed && required < project.maxOverlap()) {
+                jdbc.sql("update items set required_annotations = required_annotations + 1 where id = ?").param(itemId).update();
+                return;
+            }
+            if (!agreed) {
+                jdbc.sql("update items set status = 'DISPUTED', completed_at = ? where id = ?").params(ts(now), itemId).update();
+                outbox.write(EVENT_DISPUTED, "item", itemId, disputeEvent(project, itemId, votes, required));
+                return;
+            }
+        }
+        jdbc.sql("update items set status = 'COMPLETE', completed_at = ? where id = ?").params(ts(now), itemId).update();
+    }
+
+    private JsonNode disputeEvent(Project project, UUID itemId, Votes votes, int annotations) {
+        String externalId = jdbc.sql("select external_id from items where id = ?").param(itemId).query(String.class).single();
+        ObjectNode e = json.createObjectNode();
+        e.put("projectId", project.id().toString());
+        e.put("projectName", project.name());
+        e.put("itemId", itemId.toString());
+        e.put("externalId", externalId);
+        e.put("annotations", annotations);
+        e.put("agreement", votes.agreement());
+        e.put("minAgreement", project.minAgreement());
+        e.put("tie", votes.tie());
+        e.set("votes", votes.votes());
+        e.put("reason", votes.tie()
+                ? "a tie after " + annotations + " annotations"
+                : "the most popular answer had %.0f%% of %d annotations; %.0f%% was needed"
+                        .formatted(votes.agreement() * 100, annotations, project.minAgreement() * 100));
+        return e;
     }
 
     /** Skips the task: its slot is free again at once, and this item is never offered to this labeller again. */

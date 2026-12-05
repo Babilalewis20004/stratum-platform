@@ -91,6 +91,82 @@ class TaskConcurrencyIntegrationTest extends IntegrationTest {
                 .param(project).query(Long.class).single()).as("no lease left behind").isZero();
     }
 
+    /**
+     * The same race with adaptive overlap (2, up to 4, unanimity needed) and labellers who often
+     * disagree: items keep growing their requirement while others are being handed out. Every item
+     * ends either complete and unanimous, or disputed at exactly 4 annotations with exactly one
+     * event; no item ever gets more annotations than it needs.
+     */
+    @RepeatedTest(3)
+    void adaptiveOverlapUnderTheSameRace() throws Exception {
+        String body = """
+                {"name": "%s", "kind": "CLASSIFICATION", "labels": ["a", "b"], "overlap": 2, "maxOverlap": 4, "minAgreement": 1.0}"""
+                .formatted(unique("adaptive-race"));
+        UUID project = UUID.fromString(api.admin("POST", "/admin/projects", body).expect(201).body().get("id").asString());
+        api.importItems(project, jsonl(ITEMS, "item")).expect(200);
+        List<Api.Labeller> labellers = new ArrayList<>();
+        for (int i = 0; i < LABELLERS; i++) {
+            labellers.add(api.labeller(unique("racer")));
+        }
+        Map<Integer, String> failures = new ConcurrentHashMap<>();
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(LABELLERS);
+        List<Future<?>> done = new ArrayList<>();
+        for (Api.Labeller l : labellers) {
+            done.add(pool.submit(() -> {
+                start.await();
+                while (true) {
+                    Api.Response r = api.next(project, l);
+                    if (r.status() == 204) {
+                        return null;
+                    }
+                    if (r.status() != 200) {
+                        failures.put(failures.size(), "next: " + r.status() + " " + r.raw().body());
+                        return null;
+                    }
+                    JsonNode task = r.body();
+                    // Each labeller's own fixed opinion of each item: they agree about half the time.
+                    String label = ((l.id() + task.get("itemId").asString()).hashCode() & 1) == 0 ? "a" : "b";
+                    Api.Response s = api.submit(task, l, "{\"label\": \"" + label + "\"}");
+                    if (s.status() != 201) {
+                        failures.put(failures.size(), "submit: " + s.status() + " " + s.raw().body());
+                        return null;
+                    }
+                }
+            }));
+        }
+        start.countDown();
+        for (Future<?> f : done) {
+            f.get(2, TimeUnit.MINUTES);
+        }
+        pool.shutdown();
+
+        assertThat(failures).isEmpty();
+        record PerItem(String status, int required, int counted, long annotations, long labels, long events) {}
+        List<PerItem> items = jdbc.sql("""
+                        select i.status, i.required_annotations as required, i.annotation_count as counted,
+                               (select count(*) from annotations a where a.item_id = i.id) as annotations,
+                               (select count(distinct a.payload) from annotations a where a.item_id = i.id) as labels,
+                               (select count(*) from outbox_events e where e.aggregate_id = i.id) as events
+                          from items i where i.project_id = ?""")
+                .param(project).query(PerItem.class).list();
+        assertThat(items).hasSize(ITEMS).allSatisfy(i -> {
+            assertThat(i.annotations()).isEqualTo(i.counted()).isEqualTo(i.required());
+            if (i.status().equals("COMPLETE")) {
+                assertThat(i.labels()).as("complete means unanimous").isEqualTo(1);
+                assertThat(i.events()).isZero();
+            } else {
+                assertThat(i.status()).isEqualTo("DISPUTED");
+                assertThat(i.required()).isEqualTo(4);
+                assertThat(i.labels()).isEqualTo(2);
+                assertThat(i.events()).isEqualTo(1);
+            }
+        });
+        assertThat(items).as("the opinions split often enough to exercise both endings")
+                .anySatisfy(i -> assertThat(i.status()).isEqualTo("DISPUTED"))
+                .anySatisfy(i -> assertThat(i.required()).isGreaterThan(2));
+    }
+
     /** Two tabs asking at the same moment still get one task between them. */
     @Test
     void oneLabellerAskingTwiceAtOnceHoldsOneLease() throws Exception {

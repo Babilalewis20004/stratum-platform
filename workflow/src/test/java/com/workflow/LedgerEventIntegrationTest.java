@@ -167,6 +167,38 @@ class LedgerEventIntegrationTest extends IntegrationTest {
         assertThat(api.get("/api/v1/instances?cursor=garbage", acme).status()).isEqualTo(400);
     }
 
+    /**
+     * The labelling platform publishes disputed items to its own topic, in the ledger's envelope.
+     * A definition triggered by them routes the dispute for review, filtered on the project.
+     */
+    @Test
+    void aDisputedItemFromTheLabellingPlatformStartsAReview() {
+        upload(acme, """
+                {"name": "dispute-review",
+                 "trigger": {"event": "labelling.item.disputed",
+                             "when": [{"path": "/projectName", "op": "eq", "value": "sentiment"}]},
+                 "steps": [
+                   {"id": "review", "type": "approval", "on": {"approved": "done", "rejected": "done"}},
+                   {"id": "done", "type": "end"}]}""");
+        UUID item = UUID.randomUUID();
+        UUID eventId = UUID.randomUUID();
+        String envelope = """
+                {"eventId": "%s", "eventType": "labelling.item.disputed", "aggregateType": "item",
+                 "aggregateId": "%s", "occurredAt": "%s",
+                 "payload": {"projectName": "sentiment", "itemId": "%s", "externalId": "x", "annotations": 5,
+                             "agreement": 0.6, "tie": false, "votes": {"a": 2, "b": 3}}}"""
+                .formatted(eventId, item, Instant.now(), item);
+        kafka.send("labelling.events", item.toString(), envelope).join();
+        awaitProcessed(eventId);
+
+        assertThat(api.get("/api/v1/instances", acme).body().get("items")).singleElement().satisfies(i -> {
+            assertThat(i.get("definitionName").asString()).isEqualTo("dispute-review");
+            assertThat(i.get("currentStep").asString()).isEqualTo("review");
+            assertThat(i.get("eventType").asString()).isEqualTo("labelling.item.disputed");
+            assertThat(i.get("aggregateId").asString()).isEqualTo(item.toString());
+        });
+    }
+
     // --- helpers ------------------------------------------------------------------------------
 
     static String review(String name, long minMinorUnits) {

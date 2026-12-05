@@ -74,6 +74,7 @@ workflow:
     connect-timeout: 2s
     read-timeout: 10s
   ledger-topic: ${LEDGER_TOPIC:ledger.events}
+  labelling-topic: ${LABELLING_TOPIC:labelling.events}
   dead-letter-topic: ${LEDGER_TOPIC:ledger.events}.dlt
   consumer-concurrency: 3
   # Development value only: creating tenants needs this in X-Admin-Token.

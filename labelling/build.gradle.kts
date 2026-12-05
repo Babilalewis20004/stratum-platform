@@ -26,6 +26,8 @@ dependencies {
 	implementation("org.flywaydb:flyway-database-postgresql")
 	// Verifies the ledger's JWTs on operator endpoints (Nimbus). Not the security starter: no login here.
 	implementation("org.springframework.security:spring-security-oauth2-jose")
+	// Outbox relay to Kafka (only when labelling.outbox.publisher=kafka): disputes for the workflow engine.
+	implementation("org.springframework.boot:spring-boot-starter-kafka")
 	runtimeOnly("io.micrometer:micrometer-registry-prometheus")
 	runtimeOnly("org.postgresql:postgresql")
 	testImplementation("org.springframework.boot:spring-boot-starter-actuator-test")
@@ -36,6 +38,8 @@ dependencies {
 	testImplementation("org.springframework.boot:spring-boot-testcontainers")
 	testImplementation("org.testcontainers:testcontainers-junit-jupiter")
 	testImplementation("org.testcontainers:testcontainers-postgresql")
+	testImplementation("org.springframework.boot:spring-boot-starter-kafka-test")
+	testImplementation("org.testcontainers:testcontainers-kafka")
 	testImplementation("org.awaitility:awaitility")
 	testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }

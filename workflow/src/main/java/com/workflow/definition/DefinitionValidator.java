@@ -104,7 +104,7 @@ public final class DefinitionValidator {
             return;
         }
         if (d.trigger().event() == null || !EVENT.matcher(d.trigger().event()).matches()) {
-            out.add(new Violation("trigger.event", "must be a ledger event type such as journal.transaction.posted"));
+            out.add(new Violation("trigger.event", "must be an event type such as journal.transaction.posted or labelling.item.disputed"));
         }
         validateConditions(d.trigger().when(), "trigger.when", out);
     }

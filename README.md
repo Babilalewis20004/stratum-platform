@@ -559,7 +559,7 @@ What the runs showed, on a laptop (Docker Desktop, 4 CPUs shared by Kafka, two P
 
 At a sustainable rate, a transfer's workflow finishes about 1.3 s after the ledger commits it: ~1 s waiting for the ledger's outbox relay, ~70 ms for the fee call, and the claim delay above.
 
-### Tests (89, real Postgres and Kafka via Testcontainers; the ledger is a local stub server; the application connects as `workflow_app`, so row-level security applies throughout)
+### Tests (90, real Postgres and Kafka via Testcontainers; the ledger is a local stub server; the application connects as `workflow_app`, so row-level security applies throughout)
 
 - **Conditions and validation:**
   - Every operator, missing and null fields.
@@ -575,6 +575,7 @@ At a sustainable rate, a transfer's workflow finishes about 1.3 s after the ledg
   - The **same event delivered three times has one effect**.
   - Malformed records go to the dead-letter topic and later events still flow.
   - Instances keep their version; only the newest version fires.
+  - A `labelling.item.disputed` event on the labelling platform's topic starts a review definition.
   - Keyset paging.
 - **Execution** (`EngineIntegrationTest`, time moved by a test clock):
   - Approve finishes without touching the ledger; reject reverses **once, with a stable idempotency key**; no decision takes the timeout path.
@@ -618,7 +619,7 @@ At a sustainable rate, a transfer's workflow finishes about 1.3 s after the ledg
 
 ## Data-labelling platform (`labelling/`)
 
-People label text: one label per item (**classification**) or labelled spans in it (**spans**, for named entities, say). Every item is annotated independently by several labellers (the project's **overlap**), because the point of the platform is labels you can trust and measure. Week 1 hands out work so that every item gets exactly its overlap of independent annotations, however many people work at once. Week 2 measures the result: **gold questions** score each labeller, **Krippendorff's alpha** measures how far labellers agree beyond chance, and **majority vote** gives each item its answer. Dawid-Skene follows in week 3.
+People label text: one label per item (**classification**) or labelled spans in it (**spans**, for named entities, say). Every item is annotated independently by several labellers (the project's **overlap**), because the point of the platform is labels you can trust and measure. Week 1 hands out work so that every item gets exactly its overlap of independent annotations, however many people work at once. Week 2 measures the result: **gold questions** score each labeller, **Krippendorff's alpha** measures how far labellers agree beyond chance, and **majority vote** gives each item its answer. Week 3 goes further: **Dawid-Skene** learns how reliable each labeller is and weighs their votes accordingly. **Adaptive overlap** asks for more annotations only where labellers disagree. Items that never settle become **disputes**, sent to the workflow engine through Kafka.
 
 The service has its own Postgres (`labelling-db`, host port 5434) and runs on `:8095` (management `:8096`).
 
@@ -694,12 +695,69 @@ curl localhost:8095/admin/projects/$PROJECT/results -H "$H"                    #
 - **Majority vote** ([`Votes.java`](labelling/src/main/java/com/labelling/quality/Votes.java)): the most-voted label. A tie has no consensus (`"consensus": null, "tie": true`): picking one would be a coin toss presented as a fact. For spans, every span chosen by more than half the annotations. That is always a valid annotation: any two majorities share a labeller, whose spans can't overlap.
 - **Results** stream as JSON Lines in `externalId` order, read 500 items at a time, so a large project is never held in memory.
 
+### Dawid-Skene
+
+```bash
+curl localhost:8095/admin/projects/$PROJECT/dawid-skene -H "$H"   # priors, each labeller's estimated accuracy and confusion matrix
+```
+
+Majority vote counts every labeller the same. [`DawidSkene.java`](labelling/src/main/java/com/labelling/quality/DawidSkene.java) (Dawid and Skene, 1979) estimates every item's true label and every labeller's **confusion matrix** together, by expectation-maximisation. It learns that one labeller is right 85% of the time, another answers at random and a third calls everything "positive". Their votes are weighed accordingly, so two careless votes can lose to one careful one.
+
+- It starts from the vote shares. **Gold questions are fixed to their known answer** and anchor the confusion matrices.
+- A small pseudo-count keeps every probability above zero, so a labeller seen once isn't "never wrong". That makes it MAP EM, whose objective must never decrease, and a test checks that it doesn't.
+- Classification only. Results add Dawid-Skene's answer and its probability to every line. The report counts the items where it overrules a clear majority, and the ties it settles.
+
+**Tested on simulated labellers**, whose true confusion matrices and items' true classes are known. The simulated crowd is ten labellers, three per item, over 1,000 items: six careful (85% right), three answering at random, one leaning to one class.
+
+| | Over five simulated worlds |
+|---|---|
+| Items right, Dawid-Skene | 0.88 to 0.90 |
+| Items right, majority vote (ties broken by a coin) | 0.79 to 0.82 |
+| Each labeller's estimated accuracy | within 0.1 of the truth (random answerers at 0.29–0.43 against 0.33) |
+| Class priors | within 0.05 |
+
+The tests assert Dawid-Skene beats majority vote by at least 4 points in every world, and that adding gold questions never makes it worse on a crowd where careful labellers are outnumbered. One test sets a tolerance from the sample size: the biased labeller's error rate on a class it sees about 90 times can only be estimated to within about ±0.05. A first, tighter assertion failed for exactly that reason.
+
+### Adaptive overlap and disputes
+
+```bash
+curl -XPOST localhost:8095/admin/projects -H "$H" -H 'Content-Type: application/json' \
+  -d '{"name": "sentiment", "kind": "CLASSIFICATION", "labels": ["pos", "neg"], "overlap": 3, "maxOverlap": 5, "minAgreement": 0.7}'
+curl localhost:8095/admin/projects/$PROJECT/disputes -H "$H"
+curl -XPOST localhost:8095/admin/projects/$PROJECT/items/$ITEM/resolution -H "$H" -H 'Content-Type: application/json' \
+  -d '{"answer": {"label": "pos"}}'
+```
+
+Easy items don't need five opinions; hard ones need more than three.
+
+- An item first needs `overlap` annotations. When it has them, the most popular answer needs `minAgreement` of the votes (and no tie).
+- If it falls short, the item needs **one more**, goes back to being handed out, and is checked again, up to `maxOverlap`.
+- Still short at `maxOverlap`, it is **disputed**. This is decided under the item's row lock, in the transaction that saves the last annotation. The same transaction writes a `labelling.item.disputed` event to an **outbox**.
+- An operator records the final answer as the item's **resolution**. It is validated like an annotation, recorded once with who gave it, and appears in the results beside the vote.
+
+The database holds the line here too. An item's requirement can only grow by one at a time and never past `maxOverlap`. Only a disputed item can be resolved, and only once. `minAgreement` must be above 0.5, or two answers could both "win".
+
+Measured from the vote share at submission rather than from Dawid-Skene. The vote share is local to the item and deterministic, and needs no model refitted for the whole project inside a row lock. Dawid-Skene's view is in the results.
+
+### Disputes to the workflow engine (Kafka)
+
+The outbox relay publishes to `labelling.events` in **the ledger's envelope** (`eventId`, `eventType`, `aggregateType`, `aggregateId`, `occurredAt`, `payload`), keyed by item. It marks an event sent only after the broker's acknowledgement, and a failed event stops the batch so order holds. The workflow engine now consumes both topics, so a tenant can route disputes with an ordinary definition:
+
+```json
+{"name": "dispute-review",
+ "trigger": {"event": "labelling.item.disputed", "when": [{"path": "/projectName", "op": "eq", "value": "sentiment"}]},
+ "steps": [{"id": "review", "type": "approval", "on": {"approved": "done", "rejected": "done"}},
+           {"id": "done", "type": "end"}]}
+```
+
+The payload carries the project, item, vote counts, agreement and a reason ("the most popular answer had 60% of 5 annotations; 70% was needed"). Delivery is at least once; the engine's inbox makes it effectively once. The engine needed no new code to handle these events, only the second topic in its listener.
+
 ### Who may do what
 
 - **Operators** (`/admin/**`): the ledger's `OPERATOR` JWT (same secret and issuer as the ledger), or `X-Admin-Token`. Other roles get `403`; forged tokens `401`.
 - **Labellers** (`/api/**`): their own `lb_` key, stored only as a SHA-256 hash. A labeller can't see or submit someone else's task (`404`), and a labeller key doesn't open `/admin`.
 
-### Tests (59, real Postgres via Testcontainers; the service connects as `labelling_app`)
+### Tests (81, real Postgres and Kafka via Testcontainers; the service connects as `labelling_app`)
 
 - **Validation** (`AnnotationValidatorTest`): labels, unknown fields, sorting, empty spans, bounds, overlap and touching, surrogate pairs, every problem reported at once, the span limit.
 - **Projects and imports** (`ProjectApiIntegrationTest`): operator and labeller auth, keys stored as hashes, schema validation, idempotent imports, an import with any bad line imports nothing and lists every problem, the app role can't delete or rewrite.
@@ -710,6 +768,10 @@ curl localhost:8095/admin/projects/$PROJECT/results -H "$H"                    #
 - **Alpha** (`KrippendorffTest`): the paper's four worked examples, undefined when nothing varies, a weighted unit equals that many copies, coder order doesn't matter.
 - **The rest of the maths** (`QualityMathTest`): span segments equal character-by-character alpha on 200 random cases, majority and ties, the majority-of-spans rule, partial credit on gold, Wilson intervals.
 - **Gold** (`GoldIntegrationTest`): answers validated at import and unchangeable on re-import or by the service's role; the exact sequence `g n n g n n n n` for one in three; a task never mentions gold; everyone answers a gold item whatever the overlap; no gold once real work runs out.
+- **Dawid-Skene** (`DawidSkeneTest`, simulated crowds; `DawidSkeneIntegrationTest`): beats majority vote and recovers each labeller over five worlds, the objective never decreases, gold stays fixed and helps, unanimous labellers give the unanimous answer; through the API, a labeller who always says "pos" is estimated at 50% with "neg → pos" at 1, and every item's answer is right with probability > 0.99.
+- **Adaptive overlap** (`AdaptiveOverlapIntegrationTest`): unanimous items are done at their overlap; 2 of 3 gets a fourth; a tie and then 3 of 5 is disputed with exactly one event and its payload; resolution with a ledger operator's name, once, validated, only for disputes; settings validated; the database refusing a jump of two, a decrease, a resolution of an undisputed item and a second resolution.
+- **Under the race** (`TaskConcurrencyIntegrationTest`, repeated 3 times): 12 labellers with split opinions and adaptive overlap. Every item ends complete and unanimous, or disputed at exactly 4 annotations with exactly one event, and never has more annotations than it needs.
+- **The outbox** (`OutboxRelayIntegrationTest`, `KafkaOutboxIntegrationTest`): a failed event stops the batch and is sent first next time; a dispute reaches a real broker in the ledger's envelope, keyed by item, marked sent after the acknowledgement.
 - **Quality through the API** (`QualityIntegrationTest`): the published example entered by four labellers; three labellers with planned answers giving known accuracy, Wilson bounds, agreement with the majority, alpha and results; span agreement; operator-only endpoints and a 404 that is problem JSON, not half a stream.
 
 ## Tests
@@ -773,5 +835,5 @@ cd frontend && npm test           # money, API error, session and rate-limit hea
 
 - [x] **Week 1:** a service with its own Postgres; labellers with API keys and operators with the ledger's JWT; projects with a fixed label schema (classification or spans); all-or-nothing JSONL import; leased tasks (`SKIP LOCKED`, recount after the lock, waiting fallback, token fencing, expiry); strictly validated annotations; overlap, one-per-labeller and immutability enforced in the database; Compose and CI
 - [x] **Week 2:** gold questions (validated, fixed, mixed in one in `goldEvery`, indistinguishable, shuffled per labeller), accuracy with Wilson intervals and span partial credit, Krippendorff's alpha (nominal and interval; spans by character) tested against the published worked examples, majority vote with honest ties, JSON Lines results
-- [ ] **Week 3:** Dawid-Skene tested on simulated labellers, adaptive overlap, disputed items sent to the workflow engine as Kafka events
+- [x] **Week 3:** Dawid-Skene (MAP EM, gold fixed) tested on simulated crowds against the truth, adaptive overlap with bounds the database enforces, disputes and resolutions, an outbox relaying `labelling.item.disputed` to Kafka in the ledger's envelope, and the workflow engine consuming it
 - [ ] **Week 4:** paying labellers through ledger transfers, portal pages, metrics, a load test

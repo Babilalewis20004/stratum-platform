@@ -19,6 +19,18 @@ spring:
   mvc:
     problemdetails:
       enabled: true
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    producer:
+      # Durable and duplicate-free on the broker: every in-sync replica acknowledges, and a retry
+      # after a lost acknowledgement is de-duplicated by the idempotent producer.
+      acks: all
+      properties:
+        enable.idempotence: true
+        # Fail fast when the broker is down: the relay holds row locks while it waits, and retries later.
+        max.block.ms: 5000
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 9000
 
 management:
   # Health and metrics on their own port, which is never exposed publicly.
@@ -41,3 +53,8 @@ labelling:
   operator-jwt:
     secret: ${JWT_SECRET:}
     issuer: ${JWT_ISSUER:ledger}
+  outbox:
+    # log (default): events are only logged. kafka: published to the topic, for the workflow engine.
+    publisher: ${OUTBOX_PUBLISHER:log}
+    topic: ${LABELLING_TOPIC:labelling.events}
+    poll-interval: 1s

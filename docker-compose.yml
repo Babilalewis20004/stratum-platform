@@ -179,11 +179,16 @@ services:
       # Development value only: /admin accepts it in X-Admin-Token, or the ledger's OPERATOR token.
       LABELLING_ADMIN_TOKEN: ${LABELLING_ADMIN_TOKEN:-dev-only-admin-token-change-me}
       JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-0123456789abcdef}
+      # Disputed items go to Kafka (labelling.events), for the workflow engine to route for review.
+      OUTBOX_PUBLISHER: kafka
+      KAFKA_BOOTSTRAP: kafka:9092
     ports:
       - "8095:8095"
       - "8096:8096"   # labelling management: /actuator/health, /actuator/prometheus (never publish in production)
     depends_on:
       labelling-db:
+        condition: service_healthy
+      kafka:
         condition: service_healthy
 
   web:

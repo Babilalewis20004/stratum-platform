@@ -24,8 +24,8 @@ import tools.jackson.databind.json.JsonMapper;
 @Repository
 public class ProjectStore {
 
-    public record NewProject(String name, Project.Kind kind, List<String> labels, Integer overlap, Integer goldEvery,
-                             String instructions) {}
+    public record NewProject(String name, Project.Kind kind, List<String> labels, Integer overlap, Integer maxOverlap,
+                             Double minAgreement, Integer goldEvery, String instructions) {}
 
     /** Per-line problems in an import; nothing is imported when there are any. */
     public static class InvalidImportException extends RuntimeException {
@@ -50,12 +50,12 @@ public class ProjectStore {
     public record ImportResult(int imported, int gold, int alreadyPresent) {}
 
     /** Ordinary items and their annotations; gold questions and the answers to them counted apart. */
-    public record Stats(long items, long open, long complete, long annotations, long goldItems, long goldAnswers,
-                        long activeLeases, long labellers) {}
+    public record Stats(long items, long open, long complete, long disputed, long resolved, long annotations,
+                        long goldItems, long goldAnswers, long activeLeases, long labellers) {}
 
     private static final Pattern LABEL = Pattern.compile("[A-Za-z0-9][A-Za-z0-9 _-]{0,49}");
     private static final Pattern NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}");
-    private static final String COLUMNS = "id, name, kind, labels::text as labels, overlap, gold_every, instructions, created_at";
+    private static final String COLUMNS = "id, name, kind, labels::text as labels, overlap, max_overlap, min_agreement, gold_every, instructions, created_at";
 
     private final JdbcClient jdbc;
     private final JsonMapper json;
@@ -91,6 +91,18 @@ public class ProjectStore {
         if (overlap < 1 || overlap > 10) {
             problems.add("overlap: between 1 and 10");
         }
+        int maxOverlap = p.maxOverlap() == null ? overlap : p.maxOverlap();
+        if (maxOverlap < overlap || maxOverlap > 10) {
+            problems.add("maxOverlap: between overlap and 10");
+        }
+        Double minAgreement = p.minAgreement();
+        if (minAgreement != null && (minAgreement.isNaN() || minAgreement <= 0.5 || minAgreement > 1)) {
+            // At most half would let two answers each reach it: "agreement" on a tie.
+            problems.add("minAgreement: more than 0.5 and at most 1");
+        }
+        if (maxOverlap > overlap && minAgreement == null) {
+            problems.add("maxOverlap: above overlap needs minAgreement, which decides when an item needs more");
+        }
         int goldEvery = p.goldEvery() == null ? 10 : p.goldEvery();
         if (goldEvery < 2 || goldEvery > 100) {
             problems.add("goldEvery: between 2 and 100");
@@ -103,9 +115,12 @@ public class ProjectStore {
         }
         UUID id = UUID.randomUUID();
         try {
-            jdbc.sql("insert into projects (id, name, kind, labels, overlap, gold_every, instructions, created_at) values (?, ?, ?, cast(? as jsonb), ?, ?, ?, ?)")
-                    .params(id, p.name(), p.kind().name(), json.writeValueAsString(labels), overlap, goldEvery,
-                            p.instructions(), Timestamp.from(clock.instant()))
+            jdbc.sql("""
+                            insert into projects (id, name, kind, labels, overlap, max_overlap, min_agreement, gold_every, instructions, created_at)
+                            values (?, ?, ?, cast(? as jsonb), ?, ?, ?, ?, ?, ?)""")
+                    .params(id, p.name(), p.kind().name(), json.writeValueAsString(labels), overlap, maxOverlap,
+                            minAgreement == null ? null : java.math.BigDecimal.valueOf(minAgreement).setScale(3, java.math.RoundingMode.HALF_UP),
+                            goldEvery, p.instructions(), Timestamp.from(clock.instant()))
                     .update();
         } catch (DuplicateKeyException e) {
             throw new NameTakenException(p.name());
@@ -195,9 +210,10 @@ public class ProjectStore {
         for (Line l : lines) {
             String goldJson = l.gold() == null ? null : json.writeValueAsString(l.gold());
             int inserted = jdbc.sql("""
-                            insert into items (id, project_id, external_id, text, gold, created_at) values (?, ?, ?, ?, cast(? as jsonb), ?)
+                            insert into items (id, project_id, external_id, text, gold, required_annotations, created_at)
+                            values (?, ?, ?, ?, cast(? as jsonb), ?, ?)
                             on conflict (project_id, external_id) do nothing""")
-                    .params(UUID.randomUUID(), projectId, l.externalId(), l.text(), goldJson, now).update();
+                    .params(UUID.randomUUID(), projectId, l.externalId(), l.text(), goldJson, project.overlap(), now).update();
             if (inserted == 1) {
                 imported++;
                 gold += l.gold() == null ? 0 : 1;
@@ -227,6 +243,8 @@ public class ProjectStore {
                         select (select count(*) from items where project_id = :p and gold is null) as items,
                                (select count(*) from items where project_id = :p and gold is null and status = 'OPEN') as open,
                                (select count(*) from items where project_id = :p and gold is null and status = 'COMPLETE') as complete,
+                               (select count(*) from items where project_id = :p and gold is null and status = 'DISPUTED') as disputed,
+                               (select count(*) from items where project_id = :p and gold is null and resolution is not null) as resolved,
                                (select count(*) from annotations a join items i on i.id = a.item_id where i.project_id = :p and i.gold is null) as annotations,
                                (select count(*) from items where project_id = :p and gold is not null) as gold_items,
                                (select count(*) from annotations a join items i on i.id = a.item_id where i.project_id = :p and i.gold is not null) as gold_answers,
@@ -240,7 +258,9 @@ public class ProjectStore {
         return new Project(rs.getObject("id", UUID.class), rs.getString("name"),
                 Project.Kind.valueOf(rs.getString("kind")),
                 json.readValue(rs.getString("labels"), new TypeReference<List<String>>() {}),
-                rs.getInt("overlap"), rs.getInt("gold_every"), rs.getString("instructions"),
+                rs.getInt("overlap"), rs.getInt("max_overlap"),
+                rs.getBigDecimal("min_agreement") == null ? null : rs.getBigDecimal("min_agreement").doubleValue(),
+                rs.getInt("gold_every"), rs.getString("instructions"),
                 rs.getObject("created_at", OffsetDateTime.class));
     }
 }
