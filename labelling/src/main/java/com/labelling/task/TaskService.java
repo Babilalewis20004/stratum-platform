@@ -96,7 +96,7 @@ public class TaskService {
     /** Items with apparently free slots that this labeller hasn't done, skipped or holding. %s: the lock clause. */
     private static final String CANDIDATES = """
             select i.id from items i
-             where i.project_id = ? and i.status = 'OPEN' and i.id <> all(?)
+             where i.project_id = ? and i.status = 'OPEN' and i.gold is null and i.id <> all(?)
                and not exists (select 1 from assignments a
                                 where a.item_id = i.id and a.labeller_id = ?
                                   and a.status in ('SUBMITTED', 'RELEASED'))
@@ -120,6 +120,12 @@ public class TaskService {
                 .params(labellerId, projectId, ts(now)).query(UUID.class).optional().map(id -> task(id, project));
         if (held.isPresent()) {
             return held;
+        }
+        if (goldDue(project, labellerId) && anyEligible(project, labellerId)) {
+            Optional<UUID> gold = leaseGold(project, labellerId, now);
+            if (gold.isPresent()) {
+                return Optional.of(task(gold.get(), project));
+            }
         }
 
         List<UUID> tried = new ArrayList<>();
@@ -145,6 +151,39 @@ public class TaskService {
         }
     }
 
+    /**
+     * Is a gold question due? At least one in every {@code goldEvery} of the labeller's
+     * submissions, starting with the first, so accuracy is measured from the start. Only while
+     * there is ordinary work left for them: gold alone would measure people who produce nothing.
+     */
+    private boolean goldDue(Project project, UUID labellerId) {
+        record Done(long gold, long total) {}
+        Done done = jdbc.sql("""
+                        select count(*) filter (where i.gold is not null) as gold, count(*) as total
+                          from assignments a join items i on i.id = a.item_id
+                         where a.labeller_id = ? and a.project_id = ? and a.status = 'SUBMITTED'""")
+                .params(labellerId, project.id()).query(Done.class).single();
+        return done.gold() * project.goldEvery() <= done.total();
+    }
+
+    /**
+     * A gold question this labeller hasn't answered or skipped. They have no overlap limit, so no
+     * slot to count and no item lock: the labeller's advisory lock is enough. The order is
+     * shuffled per labeller (but stable), so labellers can't compare notes on "the first gold".
+     */
+    private Optional<UUID> leaseGold(Project project, UUID labellerId, Instant now) {
+        return jdbc.sql("""
+                        select i.id from items i
+                         where i.project_id = ? and i.gold is not null
+                           and not exists (select 1 from assignments a
+                                            where a.item_id = i.id and a.labeller_id = ?
+                                              and a.status in ('SUBMITTED', 'RELEASED'))
+                         order by md5(i.id::text || ?)
+                         limit 1""")
+                .params(project.id(), labellerId, labellerId.toString()).query(UUID.class).optional()
+                .flatMap(item -> upsertLease(item, project, labellerId, now));
+    }
+
     /** Under the item's row lock: expire stale leases, count what is left, take a slot if there is one. */
     private Optional<UUID> leaseIfFree(UUID item, Project project, UUID labellerId, Instant now) {
         jdbc.sql("""
@@ -158,6 +197,10 @@ public class TaskService {
         if (taken >= project.overlap()) {
             return Optional.empty();
         }
+        return upsertLease(item, project, labellerId, now);
+    }
+
+    private Optional<UUID> upsertLease(UUID item, Project project, UUID labellerId, Instant now) {
         // New, or this labeller's own earlier lease that ran out: give it a new token, so a
         // submission still carrying the old one is refused.
         return jdbc.sql("""
@@ -187,6 +230,7 @@ public class TaskService {
         Instant now = clock.instant();
         Project project = projects.get(a.projectId());
         String text = jdbc.sql("select text from items where id = ?").param(a.itemId()).query(String.class).single();
+        boolean gold = jdbc.sql("select gold is not null from items where id = ?").param(a.itemId()).query(Boolean.class).single();
 
         switch (a.status()) {
             case "SUBMITTED" -> {
@@ -214,6 +258,11 @@ public class TaskService {
                 .params(id, a.itemId(), labellerId, assignmentId, json.writeValueAsString(payload), ts(now)).update();
         jdbc.sql("update assignments set status = 'SUBMITTED', finished_at = ? where id = ?")
                 .params(ts(now), assignmentId).update();
+        if (gold) {
+            // Gold questions take an answer from everyone and are never complete.
+            jdbc.sql("update items set annotation_count = annotation_count + 1 where id = ?").param(a.itemId()).update();
+            return annotationFor(assignmentId);
+        }
         jdbc.sql("""
                         update items set annotation_count = annotation_count + 1,
                                status = case when annotation_count + 1 >= ? then 'COMPLETE' else 'OPEN' end,

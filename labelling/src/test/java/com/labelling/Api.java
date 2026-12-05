@@ -109,7 +109,9 @@ public class Api {
         }
         try {
             HttpResponse<String> res = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
-            JsonNode node = res.body().isBlank() ? null : json.readTree(res.body());
+            String type = res.headers().firstValue("Content-Type").orElse("");
+            // JSON Lines are left to the test to read line by line.
+            JsonNode node = res.body().isBlank() || type.startsWith("application/x-ndjson") ? null : json.readTree(res.body());
             return new Response(res.statusCode(), node, res);
         } catch (Exception e) {
             throw new IllegalStateException(e);

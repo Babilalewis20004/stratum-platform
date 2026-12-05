@@ -12,6 +12,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import com.labelling.task.AnnotationValidator;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -23,7 +24,8 @@ import tools.jackson.databind.json.JsonMapper;
 @Repository
 public class ProjectStore {
 
-    public record NewProject(String name, Project.Kind kind, List<String> labels, Integer overlap, String instructions) {}
+    public record NewProject(String name, Project.Kind kind, List<String> labels, Integer overlap, Integer goldEvery,
+                             String instructions) {}
 
     /** Per-line problems in an import; nothing is imported when there are any. */
     public static class InvalidImportException extends RuntimeException {
@@ -45,13 +47,15 @@ public class ProjectStore {
         }
     }
 
-    public record ImportResult(int imported, int alreadyPresent) {}
+    public record ImportResult(int imported, int gold, int alreadyPresent) {}
 
-    public record Stats(long items, long open, long complete, long annotations, long activeLeases, long labellers) {}
+    /** Ordinary items and their annotations; gold questions and the answers to them counted apart. */
+    public record Stats(long items, long open, long complete, long annotations, long goldItems, long goldAnswers,
+                        long activeLeases, long labellers) {}
 
     private static final Pattern LABEL = Pattern.compile("[A-Za-z0-9][A-Za-z0-9 _-]{0,49}");
     private static final Pattern NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}");
-    private static final String COLUMNS = "id, name, kind, labels::text as labels, overlap, instructions, created_at";
+    private static final String COLUMNS = "id, name, kind, labels::text as labels, overlap, gold_every, instructions, created_at";
 
     private final JdbcClient jdbc;
     private final JsonMapper json;
@@ -87,6 +91,10 @@ public class ProjectStore {
         if (overlap < 1 || overlap > 10) {
             problems.add("overlap: between 1 and 10");
         }
+        int goldEvery = p.goldEvery() == null ? 10 : p.goldEvery();
+        if (goldEvery < 2 || goldEvery > 100) {
+            problems.add("goldEvery: between 2 and 100");
+        }
         if (p.instructions() != null && p.instructions().length() > 10000) {
             problems.add("instructions: at most 10000 characters");
         }
@@ -95,9 +103,9 @@ public class ProjectStore {
         }
         UUID id = UUID.randomUUID();
         try {
-            jdbc.sql("insert into projects (id, name, kind, labels, overlap, instructions, created_at) values (?, ?, ?, cast(? as jsonb), ?, ?, ?)")
-                    .params(id, p.name(), p.kind().name(), json.writeValueAsString(labels), overlap, p.instructions(),
-                            Timestamp.from(clock.instant()))
+            jdbc.sql("insert into projects (id, name, kind, labels, overlap, gold_every, instructions, created_at) values (?, ?, ?, cast(? as jsonb), ?, ?, ?, ?)")
+                    .params(id, p.name(), p.kind().name(), json.writeValueAsString(labels), overlap, goldEvery,
+                            p.instructions(), Timestamp.from(clock.instant()))
                     .update();
         } catch (DuplicateKeyException e) {
             throw new NameTakenException(p.name());
@@ -115,15 +123,17 @@ public class ProjectStore {
     }
 
     /**
-     * Imports JSON Lines, one item per line: {@code {"externalId": "...", "text": "..."}}. All or
-     * nothing: if any line is invalid, nothing is imported and every problem is reported. An item
-     * whose externalId is already in the project with the same text is skipped, so a file can be
-     * imported again safely; the same externalId with a different text is an error.
+     * Imports JSON Lines, one item per line: {@code {"externalId": "...", "text": "..."}}, plus
+     * {@code "gold": <annotation>} for a gold question, its correct answer, checked against the
+     * project's schema like any annotation. All or nothing: if any line is invalid, nothing is
+     * imported and every problem is reported. An item already in the project with the same text
+     * and gold answer is skipped, so a file can be imported again safely; the same externalId
+     * with a different text or gold answer is an error.
      */
     @Transactional
     public ImportResult importItems(UUID projectId, String body, int max) {
-        get(projectId);
-        record Line(int number, String externalId, String text) {}
+        Project project = get(projectId);
+        record Line(int number, String externalId, String text, JsonNode gold) {}
         List<Line> lines = new ArrayList<>();
         List<String> errors = new ArrayList<>();
         Set<String> idsInFile = new HashSet<>();
@@ -151,11 +161,26 @@ public class ProjectStore {
                 errors.add("line " + number + ": text must be a non-blank string of at most 20000 characters");
                 continue;
             }
+            Set<String> unknown = new HashSet<>(node.propertyNames());
+            unknown.removeAll(Set.of("externalId", "text", "gold"));
+            if (!unknown.isEmpty()) {
+                errors.add("line " + number + ": unknown field(s) " + unknown.stream().sorted().toList());
+                continue;
+            }
+            JsonNode gold = null;
+            if (node.has("gold")) {
+                try {
+                    gold = AnnotationValidator.validate(project, text.asString(), node.get("gold"), json);
+                } catch (AnnotationValidator.InvalidAnnotationException e) {
+                    e.problems().forEach(problem -> errors.add("line " + number + ": gold: " + problem));
+                    continue;
+                }
+            }
             if (!idsInFile.add(id.asString())) {
                 errors.add("line " + number + ": externalId '" + id.asString() + "' appears earlier in the file");
                 continue;
             }
-            lines.add(new Line(number, id.asString(), text.asString()));
+            lines.add(new Line(number, id.asString(), text.asString(), gold));
         }
         if (lines.size() + errors.size() > max) {
             throw new IllegalArgumentException("At most " + max + " items per import.");
@@ -164,38 +189,47 @@ public class ProjectStore {
             throw new IllegalArgumentException("Nothing to import: send JSON Lines, one {\"externalId\", \"text\"} per line.");
         }
         int imported = 0;
+        int gold = 0;
         int present = 0;
         Timestamp now = Timestamp.from(clock.instant());
         for (Line l : lines) {
+            String goldJson = l.gold() == null ? null : json.writeValueAsString(l.gold());
             int inserted = jdbc.sql("""
-                            insert into items (id, project_id, external_id, text, created_at) values (?, ?, ?, ?, ?)
+                            insert into items (id, project_id, external_id, text, gold, created_at) values (?, ?, ?, ?, cast(? as jsonb), ?)
                             on conflict (project_id, external_id) do nothing""")
-                    .params(UUID.randomUUID(), projectId, l.externalId(), l.text(), now).update();
+                    .params(UUID.randomUUID(), projectId, l.externalId(), l.text(), goldJson, now).update();
             if (inserted == 1) {
                 imported++;
+                gold += l.gold() == null ? 0 : 1;
                 continue;
             }
-            String existing = jdbc.sql("select text from items where project_id = ? and external_id = ?")
-                    .params(projectId, l.externalId()).query(String.class).single();
-            if (existing.equals(l.text())) {
-                present++;
-            } else {
+            record Existing(String text, String gold) {}
+            Existing existing = jdbc.sql("select text, gold::text as gold from items where project_id = ? and external_id = ?")
+                    .params(projectId, l.externalId()).query(Existing.class).single();
+            JsonNode existingGold = existing.gold() == null ? null : json.readTree(existing.gold());
+            if (!existing.text().equals(l.text())) {
                 errors.add("line " + l.number() + ": externalId '" + l.externalId() + "' is already in the project with a different text");
+            } else if (!java.util.Objects.equals(existingGold, l.gold())) {
+                errors.add("line " + l.number() + ": externalId '" + l.externalId() + "' is already in the project with a different gold answer");
+            } else {
+                present++;
             }
         }
         if (!errors.isEmpty()) {
             throw new InvalidImportException(errors); // rolls back what this request inserted
         }
-        return new ImportResult(imported, present);
+        return new ImportResult(imported, gold, present);
     }
 
     public Stats stats(UUID projectId) {
         get(projectId);
         return jdbc.sql("""
-                        select (select count(*) from items where project_id = :p) as items,
-                               (select count(*) from items where project_id = :p and status = 'OPEN') as open,
-                               (select count(*) from items where project_id = :p and status = 'COMPLETE') as complete,
-                               (select count(*) from annotations a join items i on i.id = a.item_id where i.project_id = :p) as annotations,
+                        select (select count(*) from items where project_id = :p and gold is null) as items,
+                               (select count(*) from items where project_id = :p and gold is null and status = 'OPEN') as open,
+                               (select count(*) from items where project_id = :p and gold is null and status = 'COMPLETE') as complete,
+                               (select count(*) from annotations a join items i on i.id = a.item_id where i.project_id = :p and i.gold is null) as annotations,
+                               (select count(*) from items where project_id = :p and gold is not null) as gold_items,
+                               (select count(*) from annotations a join items i on i.id = a.item_id where i.project_id = :p and i.gold is not null) as gold_answers,
                                (select count(*) from assignments where project_id = :p and status = 'LEASED' and leased_until > :now) as active_leases,
                                (select count(distinct a.labeller_id) from annotations a join items i on i.id = a.item_id where i.project_id = :p) as labellers""")
                 .param("p", projectId).param("now", Timestamp.from(clock.instant()))
@@ -206,6 +240,7 @@ public class ProjectStore {
         return new Project(rs.getObject("id", UUID.class), rs.getString("name"),
                 Project.Kind.valueOf(rs.getString("kind")),
                 json.readValue(rs.getString("labels"), new TypeReference<List<String>>() {}),
-                rs.getInt("overlap"), rs.getString("instructions"), rs.getObject("created_at", OffsetDateTime.class));
+                rs.getInt("overlap"), rs.getInt("gold_every"), rs.getString("instructions"),
+                rs.getObject("created_at", OffsetDateTime.class));
     }
 }

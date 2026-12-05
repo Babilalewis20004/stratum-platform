@@ -618,7 +618,7 @@ At a sustainable rate, a transfer's workflow finishes about 1.3 s after the ledg
 
 ## Data-labelling platform (`labelling/`)
 
-People label text: one label per item (**classification**) or labelled spans in it (**spans**, for named entities, say). Every item is annotated independently by several labellers (the project's **overlap**), because the point of the platform is labels you can trust and measure. Agreement statistics, gold questions and Dawid-Skene come in weeks 2 and 3; week 1 builds the part they depend on: handing out work so that every item gets exactly its overlap of independent annotations, however many people work at once.
+People label text: one label per item (**classification**) or labelled spans in it (**spans**, for named entities, say). Every item is annotated independently by several labellers (the project's **overlap**), because the point of the platform is labels you can trust and measure. Week 1 hands out work so that every item gets exactly its overlap of independent annotations, however many people work at once. Week 2 measures the result: **gold questions** score each labeller, **Krippendorff's alpha** measures how far labellers agree beyond chance, and **majority vote** gives each item its answer. Dawid-Skene follows in week 3.
 
 The service has its own Postgres (`labelling-db`, host port 5434) and runs on `:8095` (management `:8096`).
 
@@ -670,12 +670,36 @@ These hold whatever the service does, checked by tests that bypass it with raw S
 | The service can't delete or rewrite | it connects as `labelling_app`: no `DELETE` anywhere, no `UPDATE` of item text or project labels |
 | Importing twice adds nothing | `UNIQUE (project_id, external_id)` |
 
+### Gold questions
+
+A gold question is an item imported with its correct answer: `{"externalId": "g1", "text": "…", "gold": {"label": "positive"}}`. The answer is validated against the project's schema like any annotation, and fixed: the service's role can't update it.
+
+- **Mixed into everyone's work.** One task in every `goldEvery` (a project setting, default 10) is a gold question, starting with the first, so accuracy is measured from the start. Only while ordinary work remains: gold alone would score people who produce nothing.
+- **Indistinguishable.** A gold task looks exactly like any other. Each labeller gets them in their own stable shuffled order, so "the first gold question is the one about the weather" can't be passed around. For the same reason labellers have **no endpoint showing their own accuracy**: watching a gold count tick up after a submission would reveal which task was gold.
+- **Answered by everyone.** Gold items have no overlap limit (the overlap trigger lets them through; each labeller still answers once), never become `COMPLETE`, and are left out of agreement and results.
+
+### Quality (operators)
+
+```bash
+curl localhost:8095/admin/projects/$PROJECT/agreement -H "$H"                  # Krippendorff's alpha
+curl "localhost:8095/admin/projects/$PROJECT/agreement?metric=interval" -H "$H" # for numeric labels: 1-5 stars
+curl localhost:8095/admin/projects/$PROJECT/labellers -H "$H"                  # gold accuracy, agreement with the majority
+curl localhost:8095/admin/projects/$PROJECT/results -H "$H"                    # JSON Lines: every complete item, its votes and consensus
+```
+
+- **Krippendorff's alpha** ([`Krippendorff.java`](labelling/src/main/java/com/labelling/quality/Krippendorff.java)): 1 is perfect agreement, 0 is chance, negative is worse than chance. It's built from a coincidence matrix, one unit at a time, so it handles items with different numbers of annotations (partly done items, skipped tasks) as the method intends. It's checked against all four worked examples in Krippendorff's *Computing Krippendorff's Alpha-Reliability* (2011): 0.095, 0.692, 0.743 nominal and 0.849 interval. One test enters the four-coder example **through the HTTP API**, a skipped task standing for each missing judgement, and gets the paper's numbers back. Alpha is `null`, not 1, when every value is the same, since nothing could have disagreed.
+- **Spans: character by character.** Each character is a unit, valued with the label covering it or "none", so 2 labellers marking `Ada Lovelace` and `Ada` partly agree. Characters between consecutive span boundaries all carry the same values, so each stretch is added once, weighted by its length. A randomised test checks this gives exactly the character-by-character answer.
+- **Gold accuracy** with a 95% Wilson interval: 1 right of 1 is [0.21, 1], not "100%". Spans also get partial credit (F1 over exact spans), so finding 2 of 3 entities scores 0.8.
+- **Agreement with the majority** per labeller: catches someone who disagrees with everyone, even before any gold is answered.
+- **Majority vote** ([`Votes.java`](labelling/src/main/java/com/labelling/quality/Votes.java)): the most-voted label. A tie has no consensus (`"consensus": null, "tie": true`): picking one would be a coin toss presented as a fact. For spans, every span chosen by more than half the annotations. That is always a valid annotation: any two majorities share a labeller, whose spans can't overlap.
+- **Results** stream as JSON Lines in `externalId` order, read 500 items at a time, so a large project is never held in memory.
+
 ### Who may do what
 
 - **Operators** (`/admin/**`): the ledger's `OPERATOR` JWT (same secret and issuer as the ledger), or `X-Admin-Token`. Other roles get `403`; forged tokens `401`.
 - **Labellers** (`/api/**`): their own `lb_` key, stored only as a SHA-256 hash. A labeller can't see or submit someone else's task (`404`), and a labeller key doesn't open `/admin`.
 
-### Tests (36, real Postgres via Testcontainers; the service connects as `labelling_app`)
+### Tests (59, real Postgres via Testcontainers; the service connects as `labelling_app`)
 
 - **Validation** (`AnnotationValidatorTest`): labels, unknown fields, sorting, empty spans, bounds, overlap and touching, surrogate pairs, every problem reported at once, the span limit.
 - **Projects and imports** (`ProjectApiIntegrationTest`): operator and labeller auth, keys stored as hashes, schema validation, idempotent imports, an import with any bad line imports nothing and lists every problem, the app role can't delete or rewrite.
@@ -683,6 +707,10 @@ These hold whatever the service does, checked by tests that bypass it with raw S
 - **Concurrency** (`TaskConcurrencyIntegrationTest`):
   - **12 labellers race through 40 items with overlap 3, over HTTP:** exactly 120 annotations, 3 different labellers per item, every item `COMPLETE`, no lease left behind. Repeated 3 times; it caught the premature "nothing left".
   - One labeller asking 8 times at once holds one lease.
+- **Alpha** (`KrippendorffTest`): the paper's four worked examples, undefined when nothing varies, a weighted unit equals that many copies, coder order doesn't matter.
+- **The rest of the maths** (`QualityMathTest`): span segments equal character-by-character alpha on 200 random cases, majority and ties, the majority-of-spans rule, partial credit on gold, Wilson intervals.
+- **Gold** (`GoldIntegrationTest`): answers validated at import and unchangeable on re-import or by the service's role; the exact sequence `g n n g n n n n` for one in three; a task never mentions gold; everyone answers a gold item whatever the overlap; no gold once real work runs out.
+- **Quality through the API** (`QualityIntegrationTest`): the published example entered by four labellers; three labellers with planned answers giving known accuracy, Wilson bounds, agreement with the majority, alpha and results; span agreement; operator-only endpoints and a 404 that is problem JSON, not half a stream.
 
 ## Tests
 
@@ -744,6 +772,6 @@ cd frontend && npm test           # money, API error, session and rate-limit hea
 ### Data-labelling platform
 
 - [x] **Week 1:** a service with its own Postgres; labellers with API keys and operators with the ledger's JWT; projects with a fixed label schema (classification or spans); all-or-nothing JSONL import; leased tasks (`SKIP LOCKED`, recount after the lock, waiting fallback, token fencing, expiry); strictly validated annotations; overlap, one-per-labeller and immutability enforced in the database; Compose and CI
-- [ ] **Week 2:** gold questions and per-labeller accuracy, Krippendorff's alpha (tested against published worked examples), majority vote
+- [x] **Week 2:** gold questions (validated, fixed, mixed in one in `goldEvery`, indistinguishable, shuffled per labeller), accuracy with Wilson intervals and span partial credit, Krippendorff's alpha (nominal and interval; spans by character) tested against the published worked examples, majority vote with honest ties, JSON Lines results
 - [ ] **Week 3:** Dawid-Skene tested on simulated labellers, adaptive overlap, disputed items sent to the workflow engine as Kafka events
 - [ ] **Week 4:** paying labellers through ledger transfers, portal pages, metrics, a load test
