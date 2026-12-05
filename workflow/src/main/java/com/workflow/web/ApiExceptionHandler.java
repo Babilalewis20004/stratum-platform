@@ -33,6 +33,11 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     }
 
     @ExceptionHandler
+    ProblemDetail stateConflict(com.workflow.instance.InstanceCommands.StateConflictException e) {
+        return Problems.of(HttpStatus.CONFLICT, "state-conflict", "Not allowed in this state", e.getMessage());
+    }
+
+    @ExceptionHandler
     ProblemDetail badArgument(IllegalArgumentException e) {
         return Problems.of(HttpStatus.BAD_REQUEST, "invalid-request", "Invalid request", e.getMessage());
     }

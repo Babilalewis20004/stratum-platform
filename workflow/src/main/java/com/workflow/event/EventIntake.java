@@ -3,6 +3,9 @@ package com.workflow.event;
 import com.workflow.definition.Condition;
 import com.workflow.definition.DefinitionStore;
 import com.workflow.definition.StoredDefinition;
+import com.workflow.engine.InstanceRuntime;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -10,6 +13,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import static com.workflow.engine.InstanceRuntime.ts;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
@@ -35,11 +39,13 @@ public class EventIntake {
     private final JdbcClient jdbc;
     private final DefinitionStore definitions;
     private final JsonMapper json;
+    private final Clock clock;
 
-    public EventIntake(JdbcClient jdbc, DefinitionStore definitions, JsonMapper json) {
+    public EventIntake(JdbcClient jdbc, DefinitionStore definitions, JsonMapper json, Clock clock) {
         this.jdbc = jdbc;
         this.definitions = definitions;
         this.json = json;
+        this.clock = clock;
     }
 
     @Transactional
@@ -64,12 +70,21 @@ public class EventIntake {
             if (!matches(d, e)) {
                 continue;
             }
-            started += jdbc.sql("""
-                            insert into workflow_instances (id, tenant_id, definition_id, event_id, status, current_step)
-                            values (?, ?, ?, ?, 'PENDING', ?)
+            UUID instanceId = UUID.randomUUID();
+            String firstStep = d.definition().steps().getFirst().id();
+            Instant now = clock.instant();
+            int created = jdbc.sql("""
+                            insert into workflow_instances (id, tenant_id, definition_id, event_id, status, current_step,
+                                                            due_at, step_entered_at, created_at, updated_at)
+                            values (?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)
                             on conflict (definition_id, event_id) do nothing""")
-                    .params(UUID.randomUUID(), d.tenantId(), d.id(), e.eventId(), d.definition().steps().getFirst().id())
+                    .params(instanceId, d.tenantId(), d.id(), e.eventId(), firstStep, ts(now), ts(now), ts(now), ts(now))
                     .update();
+            if (created == 1) {
+                InstanceRuntime.history(jdbc, instanceId, firstStep, "STARTED",
+                        "started by " + e.eventType() + " " + e.eventId() + " (" + d.name() + " v" + d.version() + ")", now);
+            }
+            started += created;
             log.info("Event {} ({}) started workflow {} v{} for tenant {}", e.eventId(), e.eventType(), d.name(),
                     d.version(), d.tenantId());
         }

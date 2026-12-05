@@ -47,6 +47,10 @@ public class DefinitionJson {
         return strict.writeValueAsString(d);
     }
 
+    public WorkflowDefinition readStored(String stored) {
+        return read(stored);
+    }
+
     WorkflowDefinition read(String stored) {
         try {
             return strict.readValue(stored, WorkflowDefinition.class);

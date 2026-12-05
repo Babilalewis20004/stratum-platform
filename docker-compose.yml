@@ -121,6 +121,10 @@ services:
       KAFKA_BOOTSTRAP: kafka:9092
       # Development value only: creating tenants needs it in X-Admin-Token.
       WORKFLOW_ADMIN_TOKEN: ${WORKFLOW_ADMIN_TOKEN:-dev-only-admin-token-change-me}
+      # Steps that act on the ledger call it directly, service to service (not via the public gateway).
+      LEDGER_URL: http://app:8080
+      LEDGER_USERNAME: operator
+      LEDGER_PASSWORD: operator
     ports:
       - "8090:8090"
     depends_on:
@@ -128,6 +132,8 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      app:
+        condition: service_started
 
   web:
     build: ./frontend

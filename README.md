@@ -342,7 +342,10 @@ curl -s localhost:8090/api/v1/instances -H "Authorization: Bearer $KEY"
   "name": "large-transfer-review",
   "trigger": {
     "event": "journal.transaction.posted",
-    "when": [ { "path": "/entries/0/amountMinorUnits", "op": "gte", "value": 100000 } ]
+    "when": [
+      { "path": "/entries/0/amountMinorUnits", "op": "gte", "value": 100000 },
+      { "path": "/reversesTransactionId", "op": "exists", "value": false }
+    ]
   },
   "steps": [
     { "id": "review",  "type": "approval", "timeout": "P1D",
@@ -366,6 +369,7 @@ curl -s localhost:8090/api/v1/instances -H "Authorization: Bearer $KEY"
   - **Cycles are rejected**, so every run finishes.
   - Durations are ISO-8601, at most 90 days.
 - **Versions:** uploading an existing name adds version *n*+1. Stored versions are immutable (a database trigger). The newest version handles new events, while instances keep the version they started on. If the newest version listens for a different event, older versions stop firing.
+- **Guard against your own reversals.** A reversal is itself a `journal.transaction.posted` event, with the same amount. Without the `reversesTransactionId exists false` condition above, the review workflow would start again on the reversal it just made (found in the end-to-end smoke test, where an unguarded tenant did exactly that).
 
 ### Exactly-once effects from at-least-once delivery
 
@@ -384,6 +388,53 @@ The offset is committed only after that transaction commits (`ack-mode: record`)
 | Database unavailable | Retried with exponential backoff (up to 30 s apart) for as long as it takes. The partition waits, so order is kept and nothing is lost |
 | Anything else (a bug) | Three tries, then the dead-letter topic, so one bad event can't stall the engine |
 
+### Running instances
+
+Engine nodes share nothing but the database. Each instance row says when it is next due (`due_at`) and what state it is in:
+
+| Status | Meaning |
+|---|---|
+| `PENDING` | Ready to run its current step at `due_at`: now, after a timer, or after a retry backoff |
+| `WAITING` | Waiting for an approval decision; `due_at` is the timeout |
+| `RUNNING` | Leased by one worker until `due_at` |
+| `COMPLETED`, `FAILED`, `CANCELLED` | Finished |
+
+- **Claiming:** every 500 ms a node claims as many due instances as it has free workers with `UPDATE … FROM (SELECT … FOR UPDATE SKIP LOCKED)`, which sets `status = RUNNING`, a fresh `lease_token` and a 60 s lease. Nodes never block each other and never claim the same row.
+- **Checkpoints:** an instance runs step after step until it must wait, retry, fail or finish, and the result of every step is written in its own transaction. A crash repeats at most the step that was in progress, and every step is safe to repeat.
+- **Fencing:** every checkpoint locks the row and checks that it is still `RUNNING` with *this worker's* `lease_token`. If a worker stalls past its lease, another worker claims the instance (history: `RECOVERED`, naming the previous owner), and the stale worker's writes are refused rather than applied twice.
+- **Retries:** a failing step is retried after 1 s, 2 s, 4 s … (capped at 5 min, or the ledger's `Retry-After`), and fails the instance after 6 attempts, with the error kept in `lastError`.
+- **Timers and timeouts** are just `due_at` in the future; a `Clock` is injected, so tests move time forward instead of sleeping.
+
+### Approvals
+
+```bash
+curl -s "localhost:8090/api/v1/approvals?status=PENDING" -H "Authorization: Bearer $KEY"
+curl -s -X POST localhost:8090/api/v1/approvals/$ID/decision -H "Authorization: Bearer $KEY" \
+     -H 'Content-Type: application/json' -d '{"decision": "reject", "decidedBy": "ana", "comment": "unknown beneficiary"}'
+```
+
+- Reaching an `approval` step opens one approval (`UNIQUE (instance_id, step_id)`, so a repeated step finds the existing one).
+- A decision and the step's own "now wait" checkpoint both lock the instance row first, so a decision that arrives while the step is running still wakes the instance. A second decision is a `409`.
+- An undecided approval expires at its timeout and takes the `timeout` path.
+
+### Calling the ledger
+
+`ledger.reverse` calls `POST /api/v1/transactions/{id}/reverse` with an `Idempotency-Key` derived from the instance and step (`UUID.nameUUIDFromBytes(instanceId:stepId)`), so a step repeated after a crash replays the first reversal instead of making a second.
+
+| Ledger answer | Outcome |
+|---|---|
+| `201`, or a replay of the same key | Reversed; next step |
+| `409`, and the transaction is already `REVERSED` | Done already; next step |
+| Any other `409` or `4xx` | The instance fails with the ledger's reason |
+| `401` | Token dropped, retried at once with a fresh one |
+| `408`, `429`, `5xx`, timeout, connection refused | Retried with backoff (honouring `Retry-After`) |
+
+### Instance API
+
+- `GET /api/v1/instances/{id}`: status, current step, `dueAt`, `attempts`, `lastError`, `completedAt`.
+- `GET /api/v1/instances/{id}/history`: the append-only timeline (`STARTED`, `STEP_COMPLETED`, `TIMER_SET`, `WAITING`, `APPROVAL_DECIDED`, `RETRY_SCHEDULED`, `RECOVERED`, `COMPLETED`, `FAILED`, `CANCELLED`).
+- `POST /api/v1/instances/{id}/cancel`: cancels a running or waiting instance and its pending approvals; `409` once finished.
+
 ### Tenants
 
 - Each tenant has an API key (`wf_` plus 256 random bits). Only its SHA-256 is stored, and the key is shown once.
@@ -391,7 +442,7 @@ The offset is committed only after that transaction commits (`ack-mode: record`)
 - `/admin/**` (creating tenants) needs the operator's `X-Admin-Token`.
 - Row-level security in Postgres, as a second barrier, comes in Week 3.
 
-### Tests (25, real Postgres and Kafka via Testcontainers)
+### Tests (40, real Postgres and Kafka via Testcontainers; the ledger is a local stub server)
 
 - **Conditions and validation:**
   - Every operator, missing and null fields.
@@ -408,6 +459,14 @@ The offset is committed only after that transaction commits (`ack-mode: record`)
   - Malformed records go to the dead-letter topic and later events still flow.
   - Instances keep their version; only the newest version fires.
   - Keyset paging.
+- **Execution** (`EngineIntegrationTest`, time moved by a test clock):
+  - Approve finishes without touching the ledger; reject reverses **once, with a stable idempotency key**; no decision takes the timeout path.
+  - A decision counts once (a second is `409`) and only in its own tenant; cancelling stops the instance and closes its task.
+  - Ledger failures: exponential backoff reusing the same key until it succeeds, `Retry-After` honoured, giving up after 6 attempts, a refusal fails at once with the ledger's reason, an already-reversed transaction counts as done.
+  - Branches on the payload, and a timer that fires only once its time has come.
+- **Concurrency** (`EngineConcurrencyIntegrationTest`):
+  - **8 engines race for 100 instances:** each runs exactly once, and no lease is left behind.
+  - **A worker dies holding a lease:** nobody else runs the instance until the lease expires; then another worker finishes it (`RECOVERED` in its history), and every later write from the dead worker is refused.
 - **Ledger side** (`KafkaOutboxIntegrationTest`, real Kafka):
   - The envelope, key and headers.
   - Events about one aggregate share a partition, in order.
@@ -458,7 +517,7 @@ cd frontend && npm test           # money, API error, session and rate-limit hea
 ### Workflow engine
 
 - [x] **Week 1:** Kafka (KRaft) in Compose; the ledger's outbox relay publishes to `ledger.events` (ack before marking published, keyed by aggregate); a workflow service with its own Postgres; tenants with API keys; versioned, strictly validated JSON definitions; exactly-once instance creation from at-least-once delivery (inbox plus unique constraint); a dead-letter topic
-- [ ] **Week 2:** the execution engine: durable steps claimed with `SKIP LOCKED`, approvals, timers, branches, retries with backoff, calling the ledger (reversal with an idempotency key)
+- [x] **Week 2:** the execution engine: durable steps claimed with `SKIP LOCKED`, leases fenced by token, approvals, timers, branches, retries with backoff, calling the ledger (reversal with an idempotency key), instance history and cancel
 - [ ] **Week 3:** Postgres row-level security per tenant, per-tenant quotas and fair scheduling, compensation (sagas), dead-letter replay, crash-recovery tests
 - [ ] **Week 4:** portal pages (instance timeline, approval inbox), metrics, load test
 

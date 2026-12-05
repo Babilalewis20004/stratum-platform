@@ -13,10 +13,14 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/v1/instances")
 public class InstanceController {
 
-    private final InstanceStore store;
+    public record CancelRequest(@jakarta.validation.constraints.Size(max = 500) String reason) {}
 
-    public InstanceController(InstanceStore store) {
+    private final InstanceStore store;
+    private final InstanceCommands commands;
+
+    public InstanceController(InstanceStore store, InstanceCommands commands) {
         this.store = store;
+        this.commands = commands;
     }
 
     @GetMapping
@@ -36,5 +40,21 @@ public class InstanceController {
     @GetMapping("/{id}")
     public InstanceView get(@PathVariable UUID id, HttpServletRequest request) {
         return store.get(TenantAuthFilter.tenant(request).id(), id);
+    }
+
+    /** The instance's timeline, oldest first. */
+    @GetMapping("/{id}/history")
+    public java.util.List<InstanceView.HistoryEntry> history(@PathVariable UUID id, HttpServletRequest request) {
+        return store.history(TenantAuthFilter.tenant(request).id(), id);
+    }
+
+    /** Stops an instance that hasn't finished; its open approvals are cancelled. */
+    @org.springframework.web.bind.annotation.PostMapping("/{id}/cancel")
+    public InstanceView cancel(@PathVariable UUID id,
+            @jakarta.validation.Valid @org.springframework.web.bind.annotation.RequestBody(required = false) CancelRequest body,
+            HttpServletRequest request) {
+        UUID tenant = TenantAuthFilter.tenant(request).id();
+        commands.cancel(tenant, id, body == null || body.reason() == null ? "cancelled" : "cancelled: " + body.reason());
+        return store.get(tenant, id);
     }
 }

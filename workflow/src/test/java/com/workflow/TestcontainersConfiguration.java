@@ -16,6 +16,12 @@ public class TestcontainersConfiguration {
     }
 
     @Bean
+    @org.springframework.context.annotation.Primary
+    MutableClock testClock() {
+        return new MutableClock();
+    }
+
+    @Bean
     @ServiceConnection
     KafkaContainer kafkaContainer() {
         return new KafkaContainer("apache/kafka-native:4.4.0");

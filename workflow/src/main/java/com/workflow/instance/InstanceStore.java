@@ -20,7 +20,9 @@ public class InstanceStore {
 
     private static final String SELECT = """
             select i.id, d.name as definition_name, d.version as definition_version, i.status, i.current_step,
-                   i.event_id, e.event_type, e.aggregate_id, i.created_at, i.updated_at
+                   i.event_id, e.event_type, e.aggregate_id,
+                   case when i.status = 'RUNNING' then null else i.due_at end as due_at,
+                   i.attempts, i.last_error, i.created_at, i.updated_at, i.completed_at
               from workflow_instances i
               join workflow_definitions d on d.id = i.definition_id
               join inbox_events e on e.event_id = i.event_id
@@ -36,6 +38,12 @@ public class InstanceStore {
         return jdbc.sql(SELECT + " where i.tenant_id = ? and i.id = ?")
                 .params(tenantId, id).query(InstanceView.class).optional()
                 .orElseThrow(() -> new NoSuchElementException("No workflow instance " + id + "."));
+    }
+
+    public List<InstanceView.HistoryEntry> history(UUID tenantId, UUID id) {
+        get(tenantId, id); // 404 for another tenant's instance
+        return jdbc.sql("select id, step_id, kind, detail, at from instance_history where instance_id = ? order by id")
+                .param(id).query(InstanceView.HistoryEntry.class).list();
     }
 
     /** Newest first, keyset-paged on (created_at, id), so pages stay stable as new instances arrive. */

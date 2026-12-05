@@ -17,10 +17,6 @@ import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.context.annotation.Import;
-import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.testcontainers.kafka.KafkaContainer;
 import tools.jackson.databind.JsonNode;
@@ -29,19 +25,13 @@ import tools.jackson.databind.JsonNode;
  * Ledger events published to Kafka, consumed by the engine. Envelopes are produced the way the
  * ledger's outbox relay does: key = aggregate ID, value = the JSON envelope.
  */
-@Import(TestcontainersConfiguration.class)
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-class LedgerEventIntegrationTest {
+class LedgerEventIntegrationTest extends IntegrationTest {
 
     static final String TOPIC = "ledger.events";
     static final Duration WAIT = Duration.ofSeconds(30);
 
-    @Value("${local.server.port}")
-    int port;
     @Autowired
     KafkaTemplate<Object, Object> kafka;
-    @Autowired
-    JdbcClient jdbc;
     @Autowired
     KafkaContainer broker;
 
@@ -86,7 +76,7 @@ class LedgerEventIntegrationTest {
     void aRedeliveredEventHasItsEffectOnce() {
         upload(acme, review("big-transfer", 100_000));
         String envelope = posted(UUID.randomUUID(), 200_000);
-        UUID eventId = UUID.fromString(json(envelope).get("eventId").asString());
+        UUID eventId = UUID.fromString(parse(envelope).get("eventId").asString());
 
         // At-least-once delivery: the same event three times (e.g. the relay crashed after the
         // broker's ack but before marking the row published).
@@ -115,7 +105,7 @@ class LedgerEventIntegrationTest {
         String good = posted(after, 5);
         kafka.send(TOPIC, key, good).join();
 
-        awaitProcessed(UUID.fromString(json(good).get("eventId").asString()));
+        awaitProcessed(UUID.fromString(parse(good).get("eventId").asString()));
 
         List<ConsumerRecord<String, String>> parked = deadLetters(key, 2);
         assertThat(parked).extracting(ConsumerRecord::value).containsExactly("{not json", "{\"eventId\": \"not-a-uuid\"}");
@@ -201,23 +191,19 @@ class LedgerEventIntegrationTest {
                 .formatted(UUID.randomUUID(), tx, Instant.now(), tx, UUID.randomUUID(), amount, UUID.randomUUID(), amount);
     }
 
-    void upload(String apiKey, String definition) {
-        Response r = api.post("/api/v1/definitions", definition, apiKey);
-        assertThat(r.status()).as(r.raw().body()).isEqualTo(201);
-    }
 
     UUID publish(String envelope) {
         send(envelope);
-        return UUID.fromString(json(envelope).get("eventId").asString());
+        return UUID.fromString(parse(envelope).get("eventId").asString());
     }
 
     UUID publishOnSameKeyAs(String earlier, String envelope) {
-        kafka.send(TOPIC, json(earlier).get("aggregateId").asString(), envelope).join();
-        return UUID.fromString(json(envelope).get("eventId").asString());
+        kafka.send(TOPIC, parse(earlier).get("aggregateId").asString(), envelope).join();
+        return UUID.fromString(parse(envelope).get("eventId").asString());
     }
 
     void send(String envelope) {
-        kafka.send(TOPIC, json(envelope).get("aggregateId").asString(), envelope).join();
+        kafka.send(TOPIC, parse(envelope).get("aggregateId").asString(), envelope).join();
     }
 
     void awaitProcessed(UUID eventId) {
@@ -252,7 +238,7 @@ class LedgerEventIntegrationTest {
         return new String(r.headers().lastHeader(name).value(), StandardCharsets.UTF_8);
     }
 
-    static JsonNode json(String s) {
+    static JsonNode parse(String s) {
         return tools.jackson.databind.json.JsonMapper.builder().build().readTree(s);
     }
 }

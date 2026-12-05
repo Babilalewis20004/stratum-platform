@@ -8,14 +8,8 @@ import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.context.annotation.Import;
-import org.springframework.jdbc.core.simple.JdbcClient;
 
-@Import(TestcontainersConfiguration.class)
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-class DefinitionApiIntegrationTest {
+class DefinitionApiIntegrationTest extends IntegrationTest {
 
     static final String REVIEW = """
             {"name": "large-transfer-review",
@@ -28,11 +22,7 @@ class DefinitionApiIntegrationTest {
                {"id": "reverse", "type": "ledger.reverse", "next": "done"},
                {"id": "done", "type": "end"}]}""";
 
-    @Value("${local.server.port}")
-    int port;
 
-    @Autowired
-    JdbcClient jdbc;
 
     Api api;
     String acme;

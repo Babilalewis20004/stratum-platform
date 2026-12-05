@@ -38,6 +38,20 @@ management:
         include: health,info
 
 workflow:
+  engine:
+    scheduler-enabled: true
+    poll-interval: 500ms
+    workers: 4
+    lease: 60s          # above the ledger read timeout, so a slow call can't outlive its lease
+    max-attempts: 6
+    initial-backoff: 1s # then 2, 4, 8, 16 s
+    max-backoff: 5m
+  ledger:
+    base-url: ${LEDGER_URL:http://localhost:8080}
+    username: ${LEDGER_USERNAME:operator}
+    password: ${LEDGER_PASSWORD:operator}
+    connect-timeout: 2s
+    read-timeout: 10s
   ledger-topic: ${LEDGER_TOPIC:ledger.events}
   dead-letter-topic: ${LEDGER_TOPIC:ledger.events}.dlt
   consumer-concurrency: 3
