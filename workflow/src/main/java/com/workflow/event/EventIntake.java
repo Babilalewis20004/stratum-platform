@@ -4,6 +4,7 @@ import com.workflow.definition.Condition;
 import com.workflow.definition.DefinitionStore;
 import com.workflow.definition.StoredDefinition;
 import com.workflow.engine.InstanceRuntime;
+import com.workflow.metrics.WorkflowMetrics;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
@@ -40,12 +41,17 @@ public class EventIntake {
     private final DefinitionStore definitions;
     private final JsonMapper json;
     private final Clock clock;
+    private final WorkflowMetrics metrics;
+    private final com.workflow.engine.WorkSignal signal;
 
-    public EventIntake(JdbcClient jdbc, DefinitionStore definitions, JsonMapper json, Clock clock) {
+    public EventIntake(JdbcClient jdbc, DefinitionStore definitions, JsonMapper json, Clock clock, WorkflowMetrics metrics,
+            com.workflow.engine.WorkSignal signal) {
+        this.signal = signal;
         this.jdbc = jdbc;
         this.definitions = definitions;
         this.json = json;
         this.clock = clock;
+        this.metrics = metrics;
     }
 
     @Transactional
@@ -62,6 +68,7 @@ public class EventIntake {
         if (inserted == 0) {
             log.info("Duplicate delivery of event {} ({}) at {}-{}@{}: already processed", e.eventId(), e.eventType(),
                     topic, partition, offset);
+            WorkflowMetrics.afterCommit(() -> metrics.event(true, java.time.Duration.ZERO));
             return new Result(true, 0);
         }
 
@@ -81,6 +88,8 @@ public class EventIntake {
                     .params(instanceId, d.tenantId(), d.id(), e.eventId(), firstStep, ts(now), ts(now), ts(now), ts(now))
                     .update();
             if (created == 1) {
+                String tenantName = jdbc.sql("select name from tenants where id = ?").param(d.tenantId()).query(String.class).single();
+                WorkflowMetrics.afterCommit(() -> metrics.started(tenantName, d.name()));
                 InstanceRuntime.history(jdbc, instanceId, firstStep, "STARTED",
                         "started by " + e.eventType() + " " + e.eventId() + " (" + d.name() + " v" + d.version() + ")", now);
             }
@@ -89,6 +98,11 @@ public class EventIntake {
                     d.version(), d.tenantId());
         }
         jdbc.sql("update inbox_events set instances_started = ? where event_id = ?").params(started, e.eventId()).update();
+        java.time.Duration lag = java.time.Duration.between(e.occurredAt(), Instant.now());
+        WorkflowMetrics.afterCommit(() -> metrics.event(false, lag));
+        if (started > 0) {
+            signal.signalAfterCommit(); // claim the new instances now, not at the next tick
+        }
         return new Result(false, started);
     }
 

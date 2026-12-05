@@ -12,6 +12,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param maxStepsPerClaim steps run in one go before the instance is put back in the queue (fairness)
  * @param maxAttempts      tries of a failing step (a ledger call, say) before the instance fails
  * @param initialBackoff   wait before the second try; doubled each time, up to maxBackoff
+ * @param wakeUp           claim as soon as work arrives (an event, a decision, a freed worker during a
+ *                         backlog) instead of only every pollInterval; off trades latency for fewer claim queries
  */
 @ConfigurationProperties("workflow.engine")
 public record EngineProperties(
@@ -22,7 +24,8 @@ public record EngineProperties(
         @DefaultValue("50") int maxStepsPerClaim,
         @DefaultValue("6") int maxAttempts,
         @DefaultValue("1s") Duration initialBackoff,
-        @DefaultValue("5m") Duration maxBackoff) {
+        @DefaultValue("5m") Duration maxBackoff,
+        @DefaultValue("false") boolean wakeUp) {
 
     /** Backoff before attempt n+1, after n failures: initial * 2^(n-1), capped. */
     public Duration backoff(int failures) {

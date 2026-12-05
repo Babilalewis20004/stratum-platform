@@ -69,11 +69,17 @@ class DeadLetterIntegrationTest extends IntegrationTest {
 
         // Again: refused without force; with force, harmless (the inbox has seen this event).
         assertThat(api.admin("POST", "/admin/dead-letters/0/" + offset + "/replay", null).status()).isEqualTo(409);
-        assertThat(api.admin("POST", "/admin/dead-letters/0/" + offset + "/replay?force=true", null).status()).isEqualTo(202);
+        // This time an operator signed in to the ledger, who is recorded by name.
+        Api.Response forced = api.send("POST", "/admin/dead-letters/0/" + offset + "/replay?force=true", null,
+                "Authorization", "Bearer " + OperatorAndMetricsIntegrationTest.operator("olga"));
+        assertThat(forced.status()).isEqualTo(202);
+        assertThat(jdbc.sql("select replayed_by from dead_letter_replays where dlt_partition = 0 and dlt_offset = ? order by id")
+                .param(offset).query(String.class).list()).containsExactly("admin-token", "olga");
         UUID sentinel = eventId(publishOnKey(tx.toString(), envelope(tx))); // same key, so read after the replay
         await().atMost(WAIT).until(() -> instancesOf(sentinel) == 1);
         assertThat(instancesOf(eventId)).as("replayed twice, started once").isOne();
         assertThat(find(offset).get("replays").asInt()).isEqualTo(2);
+        assertThat(find(offset).get("lastReplayedBy").asString()).isEqualTo("olga");
     }
 
     @Test

@@ -7,7 +7,11 @@ export default defineConfig({
     port: 5173,
     // Same-origin in development: no CORS configuration needed on the API. Through the
     // gateway (:8000), as in production, so rate limits and request IDs behave the same.
-    proxy: { "/api": "http://localhost:8000" },
+    // The workflow engine under /wf, as nginx serves it in the container.
+    proxy: {
+      "/api": "http://localhost:8000",
+      "/wf": { target: "http://localhost:8090", rewrite: (path) => path.replace(/^\/wf/, "") },
+    },
   },
   test: {
     environment: "jsdom",

@@ -25,6 +25,7 @@ public class InstanceController {
 
     @GetMapping
     public InstanceStore.Page list(@RequestParam(required = false) String status,
+            @RequestParam(required = false) UUID aggregateId,
             @RequestParam(defaultValue = "20") int limit,
             @RequestParam(required = false) String cursor,
             HttpServletRequest request) {
@@ -34,7 +35,7 @@ public class InstanceController {
         if (limit < 1 || limit > 100) {
             throw new IllegalArgumentException("limit must be between 1 and 100.");
         }
-        return store.list(TenantAuthFilter.tenant(request).id(), status, limit, cursor);
+        return store.list(TenantAuthFilter.tenant(request).id(), status, aggregateId, limit, cursor);
     }
 
     @GetMapping("/{id}")

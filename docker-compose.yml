@@ -85,15 +85,23 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       # Topics are created by their owners (the ledger creates ledger.events), never by a typo.
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # On the volume below. The image's default is /tmp/kraft-combined-logs, inside the container,
+      # so recreating the container used to lose every topic and committed offset.
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
     ports:
       - "9094:9094"
     volumes:
       - kafkadata:/var/lib/kafka/data
     healthcheck:
+      # Each check starts a JVM (~1 CPU-second). Every 3 s while starting, so dependants start
+      # promptly; then once a minute: at every 5 s, under load, the checks took a core and a half
+      # from the databases and skewed the workflow load test.
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
-      interval: 5s
+      start_period: 90s
+      start_interval: 3s
+      interval: 60s
       timeout: 10s
-      retries: 20
+      retries: 3
 
   # The workflow engine has its own database: no service reads another's tables.
   workflow-db:
@@ -128,8 +136,11 @@ services:
       LEDGER_URL: http://app:8080
       LEDGER_USERNAME: operator
       LEDGER_PASSWORD: operator
+      # Operators sign in to /admin with the ledger's OPERATOR token (same secret and issuer).
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-0123456789abcdef}
     ports:
       - "8090:8090"
+      - "8091:8091"   # workflow management: /actuator/health, /actuator/prometheus (never publish in production)
     depends_on:
       workflow-db:
         condition: service_healthy
@@ -144,6 +155,7 @@ services:
       - "3000:80"
     depends_on:
       - gateway
+      - workflow   # nginx resolves its upstreams when it starts
 
 volumes:
   pgdata:

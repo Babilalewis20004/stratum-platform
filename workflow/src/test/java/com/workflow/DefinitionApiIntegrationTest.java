@@ -109,7 +109,8 @@ class DefinitionApiIntegrationTest extends IntegrationTest {
         assertThat(api.send("POST", "/admin/tenants", "{\"name\": \"evil\"}").status()).isEqualTo(401);
         assertThat(api.send("POST", "/admin/tenants", "{\"name\": \"evil\"}", "X-Admin-Token", "guess").status())
                 .isEqualTo(401);
-        assertThat(api.send("GET", "/actuator/health", null).status()).isEqualTo(200);
+        // Health moved to the management port (see OperatorAndMetricsIntegrationTest).
+        assertThat(api.send("GET", "/actuator/health", null).status()).isEqualTo(404);
     }
 
     @Test

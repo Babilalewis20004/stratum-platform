@@ -6,12 +6,16 @@ import { ApiError } from "./api/client";
 import { Layout } from "./components/Layout";
 import { AccountDetailPage } from "./pages/AccountDetailPage";
 import { AccountsPage } from "./pages/AccountsPage";
+import { ApprovalsPage } from "./pages/ApprovalsPage";
+import { InstancePage } from "./pages/InstancePage";
 import { LoginPage } from "./pages/LoginPage";
 import { RateLimitPage } from "./pages/RateLimitPage";
 import { ReconciliationPage } from "./pages/ReconciliationPage";
 import { SettlementPage } from "./pages/SettlementPage";
 import { TransactionPage } from "./pages/TransactionPage";
 import { TransferPage } from "./pages/TransferPage";
+import { WorkflowAdminPage } from "./pages/WorkflowAdminPage";
+import { WorkflowsPage } from "./pages/WorkflowsPage";
 import "./styles.css";
 
 const queryClient = new QueryClient({
@@ -38,6 +42,10 @@ createRoot(document.getElementById("root")!).render(
             <Route path="/reconciliation" element={<ReconciliationPage />} />
             <Route path="/reconciliation/settlements/:id" element={<SettlementPage />} />
             <Route path="/rate-limits" element={<RateLimitPage />} />
+            <Route path="/workflows" element={<WorkflowsPage />} />
+            <Route path="/workflows/:id" element={<InstancePage />} />
+            <Route path="/approvals" element={<ApprovalsPage />} />
+            <Route path="/workflow-admin" element={<WorkflowAdminPage />} />
           </Route>
           <Route path="*" element={<Navigate to="/accounts" replace />} />
         </Routes>

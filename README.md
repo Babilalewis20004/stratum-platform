@@ -41,6 +41,10 @@ cd frontend && npm install && npm run dev   # http://localhost:5173, proxies /ap
 | **Reconciliation** | CSV import with per-row errors, Run matching, and a work queue filtered by status |
 | **Settlement** | Bank-vs-ledger comparison with the difference, manual match and write-off forms (sending `expectedVersion`), and the audit trail |
 | **Rate limits** | Fires a burst of reads through the gateway, one after another or all at once, then probes once a second. A chart plots `RateLimit-Remaining` per request: the allowance draining, the `429`s with `Retry-After`, and the bucket refilling. Hover for each response, or open it as a table with request IDs |
+| **Workflows → Instances** | One tenant's workflow instances (paste its API key; kept in `sessionStorage`), filtered by status, refreshing every 5 s |
+| **Workflows → Instance** | Where it is, what it waits for, any retry in progress, a link to the ledger transaction that started it, and the timeline (live while it runs). Cancel, with a reason |
+| **Workflows → Approvals** | The tenant's approval inbox: approve or reject with a comment, recorded under the signed-in user's name |
+| **Workflows → Workflow admin** (Operator) | Tenants with live running/due counts and editable quotas; create a tenant and use its one-time key straight away; the dead-letter topic with each record's reason, who replayed it last, and replay / replay again / replay all new |
 
 How the portal stays honest:
 
@@ -48,7 +52,8 @@ How the portal stays honest:
 - **CI drift checks:** the backend job fails if `openapi.json` doesn't match the code, and the frontend job fails if `schema.d.ts` doesn't match `openapi.json`.
 - **Money never touches floating point:** amounts stay integer minor units. Formatting and parsing use string and BigInt arithmetic, decimals per currency come from `Intl` (JPY has 0), and input with too many decimals is rejected, not rounded.
 - **Sessions:** the JWT is held in `sessionStorage` (cleared when the tab closes) and dropped on expiry or on any 401. The API's 401 carries a `Bearer` challenge, never `Basic`, so a wrong password shows the portal's own message instead of the browser's native login pop-up.
-- **Same origin:** nginx serves the built portal and proxies `/api`, as does Vite in development (to the gateway on `:8000`), so the API needs no CORS configuration.
+- **Same origin:** nginx serves the built portal and proxies `/api`, as does Vite in development (to the gateway on `:8000`), so the API needs no CORS configuration. `/wf/` goes to the workflow engine the same way.
+- **One sign-in for both services:** the workflow engine verifies the ledger's own JWTs, so the operator pages send the portal's existing session token. Tenant pages use the tenant's API key instead; nothing is stored beyond the tab.
 
 ## Users, roles and authentication
 
@@ -499,9 +504,62 @@ Live run against the real ledger: a customer holding £1,000.00 pays £10.00, wh
   - `workflow_app` has no `DELETE` on any table, and no `UPDATE` on definitions or history.
   - This guards against application bugs (a query missing `where tenant_id = ?`). It doesn't guard against SQL injection, which could set the scope itself; that is the parameterised queries' job.
 - **Quotas:** `PUT /admin/tenants/{id}/quota {"maxConcurrent": 5}`. `GET /admin/tenants` shows each tenant's quota, its running instances and its backlog of due ones.
-- `/admin/**` needs the operator's `X-Admin-Token`.
+- **Operators** reach `/admin/**` in either of two ways:
+  - signed in to the ledger: `Authorization: Bearer <ledger JWT>` with the `OPERATOR` role. The engine verifies the signature (HS256, the ledger's secret), the issuer and the expiry, the way the gateway does. This is what the portal sends.
+  - `X-Admin-Token`, the shared secret, for scripts.
 
-### Tests (76, real Postgres and Kafka via Testcontainers; the ledger is a local stub server; the application connects as `workflow_app`, so row-level security applies throughout)
+  A valid token without the role is `403`; a forged, expired or foreign-issuer token, or a tenant key, is `401`. Dead-letter replays record who did them: the ledger username, or `admin-token`.
+
+### Metrics (Prometheus on the management port)
+
+`curl localhost:8091/actuator/prometheus`. Like the gateway's, the management port is never exposed publicly (nor proxied by the portal). Everything carries `application=workflow`. Histograms publish buckets, so percentiles aggregate across instances.
+
+| Metric | Tags | Answers |
+|---|---|---|
+| `workflow_instance_e2e_seconds` (histogram) | `tenant`, `status` | From the ledger committing the transaction to the instance finishing: what a tenant actually waits |
+| `workflow_event_lag_seconds` (histogram) | | From the ledger's commit to the engine taking the event in (outbox relay + Kafka + intake) |
+| `workflow_claim_delay_seconds` (histogram) | | From an instance coming due to a worker claiming it: the engine's own queueing |
+| `workflow_instances_current` (gauge) | `tenant`, `state` (`due`, `running`, `waiting`) | Each tenant's backlog right now (refreshed every 5 s) |
+| `workflow_steps_seconds` | `type`, `outcome` | Step latency, and how often steps advance, retry or fail |
+| `workflow_ledger_calls_seconds` | `operation`, `result` (`posted`, `refused`, `unavailable`, …) | Is the ledger slow or down, from the engine's side? |
+| `workflow_claim_seconds`, `workflow_instances_claimed_total`, `workflow_leases_recovered_total` | | Claim cost and batch size; workers that died holding a lease |
+| `workflow_instances_started_total`, `_finished_total` | `tenant`, `definition` (`status`) | Throughput per tenant and workflow |
+| `workflow_events_total`, `workflow_dead_letters_total`, `workflow_retries_total`, `workflow_compensations_total` | `result` / `action` / `phase` | Duplicates absorbed by the inbox, events parked and replayed, retries, undo steps left for an operator |
+
+Counts that describe database changes are recorded after the commit, so a rolled-back transaction never shows up.
+
+### Load test ([`loadtest/workflow.js`](loadtest/workflow.js), k6)
+
+Two tenants share the engine, each with a one-step workflow that posts a 1p fee back to the ledger (a real call, with an idempotency key). A *noisy* tenant posts far more transfers than a *quiet* one; every transfer is a real ledger transfer. The quiet tenant's iterations poll until their instance completes (client-side e2e); at the end the script waits for the backlog to drain and prints the engine's own e2e percentiles per tenant from the histogram above.
+
+```bash
+docker run --rm -i -e HOST=host.docker.internal grafana/k6 run - <loadtest/workflow.js
+# NOISY_RATE (default 40/s), QUIET_RATE (2/s), DURATION, ACCOUNTS, QUIET_P95_MS
+```
+
+What the runs showed, on a laptop (Docker Desktop, 4 CPUs shared by Kafka, two Postgres, two JVMs and k6), and what was changed because of it:
+
+1. **The first version of the test measured the wrong thing.** Every transfer used the same two accounts, so they all queued on the ledger's row locks until its connection pool ran dry (51 s requests). Transfers now spread over 40 accounts, and the fee goes between the transaction's own accounts.
+2. **Baseline at 10 + 2 transfers/s: the stack saturates.** The engine finished 4.5 instances/s; the noisy tenant's e2e p50 was 64 s, the quiet tenant's 9.6 s. **Fair claiming held**: the quiet tenant waited about 7× less than the noisy one with the same engine.
+3. **The bottleneck was intake, not the engine.** The ledger's relay delivered in ~1 s (its poll interval), but the engine took a mean 17 s to consume: each event took ~225 ms on each of 3 consumer threads. Slow-query logging showed `COMMIT` dominating (~70 ms each, WAL fsync on Docker Desktop's disk).
+   - Committing Kafka offsets per poll batch instead of per record (safe, because the inbox ignores redelivered events) cut that to 178 ms per event and the event lag to 9.6 s. **Kept.**
+   - A bigger connection pool plus 6 consumers made it worse (371 ms per event): more contention on the same disk. **Not kept.**
+4. **Claiming on demand instead of on a 500 ms tick** (`workflow.engine.wake-up`): the poller claims as soon as an event or a decision makes work due, and again whenever a worker frees up during a backlog. Three alternating runs at 4 + 1 transfers/s, each started only once the machine was idle (medians):
+
+   | | wake-up off (default) | wake-up on |
+   |---|---|---|
+   | claim delay p50 | 440 ms | **56 ms** |
+   | claim delay p95 | **885 ms** | 1,740 ms |
+   | noisy e2e p50 (engine) | 1,402 ms | 1,333 ms |
+   | quiet p95 (client) | **1.9 s** | 5.8 s |
+   | claim queries | 1.9/s | 5–6/s |
+
+   It reliably cuts the typical wait, but it runs about three times as many claim queries, most of which find one instance. On a database whose commits cost ~70 ms that load shows up in the tail, and one of the three runs fell behind entirely. The e2e median barely moved, because the ledger relay's 1 s poll is most of it. So it ships **off**; coalescing signals (claim at most every few tens of ms) is the obvious next step before turning it on.
+5. **The test harness itself skewed early results:** the Compose Kafka healthcheck started a JVM every 5 s (about 1.5 cores under load; now once a minute after startup), and Kafka's data was not actually on its volume (`KAFKA_LOG_DIRS` was missing, so recreating the container lost every topic). Both are fixed in `docker-compose.yml`.
+
+At a sustainable rate, a transfer's workflow finishes about 1.3 s after the ledger commits it: ~1 s waiting for the ledger's outbox relay, ~70 ms for the fee call, and the claim delay above.
+
+### Tests (89, real Postgres and Kafka via Testcontainers; the ledger is a local stub server; the application connects as `workflow_app`, so row-level security applies throughout)
 
 - **Conditions and validation:**
   - Every operator, missing and null fields.
@@ -547,6 +605,12 @@ Live run against the real ledger: a customer holding £1,000.00 pays £10.00, wh
   - A parked event is listed with its reason, then replayed and processed once.
   - A second replay is refused without `force`, and harmless with it.
   - A still-broken record is parked again; replay-all skips what was already replayed; the endpoints are operator-only.
+- **Operators, metrics and search** (`OperatorAndMetricsIntegrationTest`):
+  - A ledger `OPERATOR` token opens `/admin`; other roles get `403`; forged, expired, foreign-issuer and tenant-key bearers get `401`; a wrong `X-Admin-Token` isn't rescued by a valid token; an operator token isn't a tenant key.
+  - `GET /api/v1/tenant` names the key's tenant; `?aggregateId=` finds a transaction's instances.
+  - A finished workflow appears in `/actuator/prometheus` on the management port (started, finished, e2e buckets per tenant, claim and step timers), and neither metrics nor health are served on the public port.
+  - Dead-letter replays record who replayed them.
+- **The poller** (`PollerIntegrationTest`, with a one-hour tick so only signals can explain progress): an event that starts an instance wakes it; a backlog of 7 drains through 2 workers without ticks; without a backlog a finished worker does not poll.
 - **Ledger side** (`KafkaOutboxIntegrationTest`, real Kafka):
   - The envelope, key and headers.
   - Events about one aggregate share a partition, in order.
@@ -599,7 +663,7 @@ cd frontend && npm test           # money, API error, session and rate-limit hea
 - [x] **Week 1:** Kafka (KRaft) in Compose; the ledger's outbox relay publishes to `ledger.events` (ack before marking published, keyed by aggregate); a workflow service with its own Postgres; tenants with API keys; versioned, strictly validated JSON definitions; exactly-once instance creation from at-least-once delivery (inbox plus unique constraint); a dead-letter topic
 - [x] **Week 2:** the execution engine: durable steps claimed with `SKIP LOCKED`, leases fenced by token, approvals, timers, branches, retries with backoff, calling the ledger (reversal with an idempotency key), instance history and cancel
 - [x] **Week 3:** Postgres row-level security per tenant (a non-owner app role, fail-closed scopes), exact per-tenant concurrency quotas and round-robin fair claiming, sagas (`ledger.transfer` undone newest first on failure or cancel, cancel-at-checkpoint), dead-letter listing and replay, crash-recovery tests
-- [ ] **Week 4:** portal pages (instance timeline, approval inbox), metrics, load test
+- [x] **Week 4:** Prometheus metrics (per-tenant e2e, event lag and claim delay histograms, backlog gauges), operators signing in with the ledger's JWT (`OPERATOR` role, replays audited by name), portal pages (instances, live timeline with cancel, approval inbox, tenants and quotas, dead-letter replay), a k6 load test with noisy and quiet tenants, batch offset commits, an optional wake-up poller measured and left off
 
 ### Gateway
 

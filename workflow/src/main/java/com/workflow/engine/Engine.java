@@ -8,6 +8,7 @@ import com.workflow.db.DbScope;
 import com.workflow.engine.InstanceRuntime.Checkpointed;
 import com.workflow.engine.InstanceRuntime.Claimed;
 import com.workflow.engine.InstanceRuntime.Compensation;
+import com.workflow.metrics.WorkflowMetrics;
 import java.net.InetAddress;
 import java.time.Clock;
 import java.time.Duration;
@@ -49,9 +50,21 @@ public class Engine implements DisposableBean {
     private final String owner;
     private final ExecutorService pool;
     private final Semaphore slots;
+    private final WorkflowMetrics metrics;
+    private final WorkSignal signal;
+    /** Whether the last poll filled every free worker: more may be due, so a freed worker should poll again at once. */
+    private volatile boolean saturated;
 
+    /** For tests that drive the engine themselves: nothing waits on its signal. */
     public Engine(InstanceRuntime runtime, Steps steps, EngineProperties props, Clock clock) {
+        this(runtime, steps, props, clock, new WorkSignal());
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public Engine(InstanceRuntime runtime, Steps steps, EngineProperties props, Clock clock, WorkSignal signal) {
+        this.signal = signal;
         this.runtime = runtime;
+        this.metrics = runtime.metrics();
         this.steps = steps;
         this.props = props;
         this.clock = clock;
@@ -64,7 +77,15 @@ public class Engine implements DisposableBean {
         return owner;
     }
 
-    /** One poll (the scheduler calls this): claims as many due instances as there are free workers. */
+    public WorkSignal signal() {
+        return signal;
+    }
+
+    /**
+     * One poll (the poller calls this): claims as many due instances as there are free workers.
+     * If that fills them all, there may be more due, so each worker signals the poller when it
+     * finishes; otherwise the poller waits for its tick or a signal that new work arrived.
+     */
     public int poll() {
         int free = slots.availablePermits();
         if (free == 0) {
@@ -72,6 +93,7 @@ public class Engine implements DisposableBean {
         }
         Instant now = clock.instant();
         List<Claimed> claimed = runtime.claim(now, free, owner, now.plus(props.lease()));
+        saturated = claimed.size() == free;
         for (Claimed c : claimed) {
             slots.acquireUninterruptibly();
             pool.execute(() -> {
@@ -79,6 +101,9 @@ public class Engine implements DisposableBean {
                     run(c);
                 } finally {
                     slots.release();
+                    if (saturated) {
+                        signal.signal();
+                    }
                 }
             });
         }
@@ -124,6 +149,7 @@ public class Engine implements DisposableBean {
         for (int i = 0; i < props.maxStepsPerClaim(); i++) {
             Instant now = clock.instant();
             Outcome outcome;
+            long started = System.nanoTime();
             try {
                 outcome = steps.run(c, now);
             } catch (RuntimeException e) {
@@ -132,6 +158,7 @@ public class Engine implements DisposableBean {
                 log.warn("Step {} of instance {} threw", c.currentStep(), c.id(), e);
                 outcome = new Outcome.Retry(e.getClass().getSimpleName() + ": " + e.getMessage(), null);
             }
+            metrics.step(stepType(c), outcomeName(outcome), Duration.ofNanos(System.nanoTime() - started));
             Claimed current = c;
             String step = c.currentStep();
             Checkpointed result;
@@ -155,9 +182,10 @@ public class Engine implements DisposableBean {
                 case Outcome.Complete done -> result = runtime.checkpoint(current, jdbc -> {
                     end(jdbc, current.id(), "COMPLETED", now);
                     history(jdbc, current.id(), step, "COMPLETED", null, now);
+                    runtime.ended(jdbc, current.id(), "COMPLETED", now);
                 });
                 case Outcome.Fail f -> result = runtime.checkpoint(current,
-                        jdbc -> InstanceRuntime.stop(jdbc, current.id(), "FAILED", f.error(), f.error(), now));
+                        jdbc -> runtime.stop(jdbc, current.id(), "FAILED", f.error(), f.error(), now));
                 case Outcome.Sleep s -> result = runtime.checkpoint(current, jdbc -> {
                     release(jdbc, current.id(), "PENDING", s.until(), now);
                     if (s.note() != null) {
@@ -196,6 +224,7 @@ public class Engine implements DisposableBean {
                     history(jdbc, current.id(), step, "COMPENSATED", "every completed step was undone", now);
                     end(jdbc, current.id(), current.compensatingFor(), now);
                     history(jdbc, current.id(), step, current.compensatingFor(), "after compensation", now);
+                    runtime.ended(jdbc, current.id(), current.compensatingFor(), now);
                 });
                 if (result == Checkpointed.LOST) {
                     lost(c);
@@ -219,6 +248,7 @@ public class Engine implements DisposableBean {
                         jdbc.sql("update workflow_instances set attempts = 0, updated_at = ? where id = ?")
                                 .params(ts(now), current.id()).update();
                         history(jdbc, current.id(), undo.stepId(), "UNDONE", d.note(), now);
+                        WorkflowMetrics.afterCommit(() -> metrics.compensation("undone"));
                     });
                     if (result == Checkpointed.HELD) {
                         c = c.withAttempts(0);
@@ -249,7 +279,7 @@ public class Engine implements DisposableBean {
                 if (compensating) {
                     stuck(jdbc, c, null, gaveUp, now);
                 } else {
-                    InstanceRuntime.stop(jdbc, c.id(), "FAILED", gaveUp, gaveUp, now);
+                    runtime.stop(jdbc, c.id(), "FAILED", gaveUp, gaveUp, now);
                 }
             });
         }
@@ -261,11 +291,12 @@ public class Engine implements DisposableBean {
                     .params(failures, compensating, truncate(error), c.id()).update();
             release(jdbc, c.id(), "PENDING", at, now);
             history(jdbc, c.id(), step, "RETRY_SCHEDULED", "attempt " + failures + " failed: " + error + "; next try at " + at, now);
+            WorkflowMetrics.afterCommit(() -> metrics.retry(compensating ? "compensation" : "step"));
         });
     }
 
     /** A compensation that can't be done automatically: FAILED, and the timeline says what is left. */
-    private static void stuck(JdbcClient jdbc, Claimed c, Compensation undo, String error, Instant now) {
+    private void stuck(JdbcClient jdbc, Claimed c, Compensation undo, String error, Instant now) {
         long left = jdbc.sql("select count(*) from compensations where instance_id = ? and status = 'RECORDED'")
                 .param(c.id()).query(Long.class).single();
         String detail = error + "; " + left + " step" + (left == 1 ? "" : "s")
@@ -274,6 +305,24 @@ public class Engine implements DisposableBean {
                 .params(truncate("compensation failed: " + detail), c.id()).update();
         end(jdbc, c.id(), "FAILED", now);
         history(jdbc, c.id(), undo == null ? c.currentStep() : undo.stepId(), "COMPENSATION_FAILED", detail, now);
+        runtime.ended(jdbc, c.id(), "FAILED", now);
+        WorkflowMetrics.afterCommit(() -> metrics.compensation("stuck"));
+    }
+
+    private static String stepType(Claimed c) {
+        return c.definition().steps().stream().filter(s -> s.id().equals(c.currentStep())).map(s -> s.type())
+                .findFirst().orElse("unknown");
+    }
+
+    private static String outcomeName(Outcome o) {
+        return switch (o) {
+            case Outcome.Advance a -> "advance";
+            case Outcome.Complete c -> "complete";
+            case Outcome.Sleep s -> "sleep";
+            case Outcome.Await w -> "await";
+            case Outcome.Retry r -> "retry";
+            case Outcome.Fail f -> "fail";
+        };
     }
 
     private void lost(Claimed c) {

@@ -53,6 +53,7 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
 .nav { display: flex; flex-direction: column; gap: 2px; }
 .nav a { color: #c9d1da; padding: 8px 10px; border-radius: 8px; font-weight: 500; }
 .nav a:hover { background: #1b2631; text-decoration: none; color: #fff; }
+.nav-section { color: #7d8b98; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; padding: 14px 10px 4px; }
 .nav a.active { background: #1f2f3c; color: #fff; box-shadow: inset 3px 0 0 #2dd4bf; }
 .sidebar-footer { margin-top: auto; padding: 12px 10px 0; border-top: 1px solid #22303c; display: grid; gap: 8px; }
 .sidebar-footer .who { color: #fff; font-weight: 600; }
@@ -165,6 +166,19 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .timeline li { display: grid; grid-template-columns: 12px 1fr; gap: 12px; }
 .timeline .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); margin-top: 5px; }
 .timeline .meta { color: var(--muted); font-size: 12.5px; }
+.timeline .dot.success { background: var(--success); }
+.timeline .dot.warning { background: var(--warning); }
+.timeline .dot.danger { background: var(--danger); }
+.timeline .dot.neutral { background: var(--faint); }
+
+/* --- workflows ----------------------------------------------------------------------- */
+.grow { flex: 1; }
+.row > .field.grow { min-width: 260px; }
+.row:has(> .field) { align-items: flex-end; }
+.tenant-bar { gap: 8px; }
+.decision { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.decision input { min-width: 180px; }
+.wrap-anywhere { overflow-wrap: anywhere; }
 
 /* --- simulator log ------------------------------------------------------------------- */
 .log { display: grid; gap: 8px; }

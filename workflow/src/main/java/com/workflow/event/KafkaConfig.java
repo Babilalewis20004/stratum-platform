@@ -40,13 +40,15 @@ public class KafkaConfig {
     }
 
     @Bean
-    DefaultErrorHandler errorHandler(KafkaTemplate<Object, Object> kafka, WorkflowProperties props) {
+    DefaultErrorHandler errorHandler(KafkaTemplate<Object, Object> kafka, WorkflowProperties props,
+            com.workflow.metrics.WorkflowMetrics metrics) {
         DeadLetterPublishingRecoverer toDlt = new DeadLetterPublishingRecoverer(kafka,
                 (record, e) -> new TopicPartition(props.deadLetterTopic(), 0));
         DefaultErrorHandler handler = new DefaultErrorHandler((record, e) -> {
             log.error("Parking {}-{}@{} on {}: {}", record.topic(), record.partition(), record.offset(),
                     props.deadLetterTopic(), e.getMessage());
             toDlt.accept(record, e);
+            metrics.deadLetter("parked");
         }, new FixedBackOff(500, 2));
 
         ExponentialBackOff untilTheDatabaseIsBack = new ExponentialBackOff(500, 2);

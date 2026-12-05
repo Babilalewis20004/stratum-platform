@@ -48,7 +48,10 @@ public class LedgerClient {
     private volatile String token;
     private volatile Instant tokenExpires = Instant.EPOCH;
 
-    public LedgerClient(LedgerProperties props, JsonMapper json, Clock clock) {
+    private final com.workflow.metrics.WorkflowMetrics metrics;
+
+    public LedgerClient(LedgerProperties props, JsonMapper json, Clock clock, com.workflow.metrics.WorkflowMetrics metrics) {
+        this.metrics = metrics;
         HttpClient jdk = HttpClient.newBuilder().connectTimeout(props.connectTimeout()).build();
         JdkClientHttpRequestFactory factory = new JdkClientHttpRequestFactory(jdk);
         factory.setReadTimeout(props.readTimeout());
@@ -64,9 +67,22 @@ public class LedgerClient {
      * replays that result instead of reversing twice.
      */
     public Result reverse(UUID transactionId, UUID idempotencyKey, String referenceCode, String description) {
-        return post("/api/v1/transactions/" + transactionId + "/reversals", idempotencyKey,
+        return timed("reverse", () -> post("/api/v1/transactions/" + transactionId + "/reversals", idempotencyKey,
                 json.createObjectNode().put("referenceCode", referenceCode).put("description", description),
-                () -> "REVERSED".equals(transactionStatus(transactionId)));
+                () -> "REVERSED".equals(transactionStatus(transactionId))));
+    }
+
+    private Result timed(String operation, java.util.function.Supplier<Result> call) {
+        long started = System.nanoTime();
+        Result r = call.get();
+        String result = switch (r) {
+            case Result.Posted p -> "posted";
+            case Result.AlreadyReversed a -> "already_reversed";
+            case Result.Refused f -> "refused";
+            case Result.Unavailable u -> "unavailable";
+        };
+        metrics.ledgerCall(operation, result, Duration.ofNanos(System.nanoTime() - started));
+        return r;
     }
 
     /**
@@ -75,13 +91,13 @@ public class LedgerClient {
      */
     public Result transfer(UUID idempotencyKey, UUID debitAccountId, UUID creditAccountId, long amountMinorUnits,
             String currency, String referenceCode, String description) {
-        return post("/api/v1/transfers", idempotencyKey, json.createObjectNode()
+        return timed("transfer", () -> post("/api/v1/transfers", idempotencyKey, json.createObjectNode()
                 .put("debitAccountId", debitAccountId.toString())
                 .put("creditAccountId", creditAccountId.toString())
                 .put("amountMinorUnits", amountMinorUnits)
                 .put("currency", currency)
                 .put("referenceCode", referenceCode)
-                .put("description", description), () -> false);
+                .put("description", description), () -> false));
     }
 
     /** {@code goalMet}: on a 409, whether what the call wanted is true anyway. */

@@ -3,6 +3,8 @@ package com.workflow.engine;
 import com.workflow.db.DbScope;
 import com.workflow.definition.DefinitionJson;
 import com.workflow.definition.WorkflowDefinition;
+import com.workflow.metrics.WorkflowMetrics;
+import java.time.Duration;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Clock;
@@ -84,14 +86,20 @@ public class InstanceRuntime {
     private final DefinitionJson definitions;
     private final JsonMapper json;
     private final Clock clock;
+    private final WorkflowMetrics metrics;
 
     public InstanceRuntime(JdbcClient jdbc, TransactionTemplate tx, DefinitionJson definitions, JsonMapper json,
-            Clock clock) {
+            Clock clock, WorkflowMetrics metrics) {
         this.jdbc = jdbc;
         this.tx = tx;
         this.definitions = definitions;
         this.json = json;
         this.clock = clock;
+        this.metrics = metrics;
+    }
+
+    public WorkflowMetrics metrics() {
+        return metrics;
     }
 
     public static OffsetDateTime ts(Instant i) {
@@ -115,7 +123,14 @@ public class InstanceRuntime {
      * </ol>
      */
     public List<Claimed> claim(Instant now, int limit, String owner, Instant leaseUntil) {
-        return DbScope.asSystem(() -> tx.execute(status -> {
+        long started = System.nanoTime();
+        List<Claimed> claimed = DbScope.asSystem(() -> claimTx(now, limit, owner, leaseUntil));
+        metrics.claimed(claimed.size(), Duration.ofNanos(System.nanoTime() - started));
+        return claimed;
+    }
+
+    private List<Claimed> claimTx(Instant now, int limit, String owner, Instant leaseUntil) {
+        return tx.execute(status -> {
             List<UUID> locked = jdbc.sql("""
                             select t.id from tenants t
                              where exists (select 1 from workflow_instances i
@@ -158,16 +173,16 @@ public class InstanceRuntime {
                 return List.<Claimed>of();
             }
 
-            record Row(UUID id, String previousStatus, String previousOwner) {}
+            record Row(UUID id, String previousStatus, String previousOwner, java.time.OffsetDateTime previousDue) {}
             List<Row> rows = jdbc.sql("""
                             update workflow_instances w
                                set status = 'RUNNING', lease_token = gen_random_uuid(), lease_owner = ?, due_at = ?, updated_at = ?
-                              from (select id, status as previous_status, lease_owner as previous_owner
+                              from (select id, status as previous_status, lease_owner as previous_owner, due_at as previous_due
                                       from workflow_instances
                                      where id = any(?) and status in %s and due_at <= ?
                                        for update skip locked) c
                              where w.id = c.id
-                            returning w.id, c.previous_status, c.previous_owner""".formatted(CLAIMABLE))
+                            returning w.id, c.previous_status, c.previous_owner, c.previous_due""".formatted(CLAIMABLE))
                     .params(owner, ts(leaseUntil), ts(now), picked.toArray(UUID[]::new), ts(now))
                     .query(Row.class).list();
             if (rows.isEmpty()) {
@@ -180,6 +195,11 @@ public class InstanceRuntime {
                                     + "select id, current_step, 'RECOVERED', ?, ? from workflow_instances where id = ?")
                             .params("lease of " + r.previousOwner() + " expired; resumed by " + owner, ts(now), r.id())
                             .update();
+                    WorkflowMetrics.afterCommit(metrics::recovered);
+                } else {
+                    // How long it sat due before a worker took it: the engine's own queueing delay.
+                    Duration waited = Duration.between(r.previousDue().toInstant(), now);
+                    WorkflowMetrics.afterCommit(() -> metrics.claimDelay(waited));
                 }
             }
             Map<UUID, String> previous = new HashMap<>();
@@ -195,7 +215,7 @@ public class InstanceRuntime {
                              where i.id = any(?)""")
                     .param(rows.stream().map(Row::id).toArray(UUID[]::new))
                     .query((rs, n) -> claimed(rs, previous.get(rs.getObject("id", UUID.class)))).list();
-        }));
+        });
     }
 
     private Claimed claimed(ResultSet rs, String previousStatus) throws SQLException {
@@ -248,7 +268,7 @@ public class InstanceRuntime {
      * cancelled. If it has completed steps to undo, it doesn't end yet: it starts compensating
      * (PENDING, due now) and ends as {@code finalStatus} once every step is undone.
      */
-    public static void stop(JdbcClient jdbc, UUID id, String finalStatus, String detail, String error, Instant now) {
+    public void stop(JdbcClient jdbc, UUID id, String finalStatus, String detail, String error, Instant now) {
         jdbc.sql("update approvals set status = 'CANCELLED', decided_at = ? where instance_id = ? and status = 'PENDING'")
                 .params(ts(now), id).update();
         String step = jdbc.sql("select current_step from workflow_instances where id = ?").param(id).query(String.class).single();
@@ -269,7 +289,26 @@ public class InstanceRuntime {
                                    completed_at = ?, updated_at = ? where id = ?""")
                     .params(finalStatus, truncate(error), ts(now), ts(now), id).update();
             history(jdbc, id, step, finalStatus, detail, now);
+            ended(jdbc, id, finalStatus, now);
         }
+    }
+
+    /**
+     * Call in the transaction that gives an instance its final status: counts it, and its
+     * latency from the ledger event, once that transaction commits.
+     */
+    public void ended(JdbcClient jdbc, UUID id, String status, Instant now) {
+        record Info(String tenant, String definition, OffsetDateTime occurredAt) {}
+        Info info = jdbc.sql("""
+                        select t.name as tenant, d.name as definition, e.occurred_at
+                          from workflow_instances i
+                          join tenants t on t.id = i.tenant_id
+                          join workflow_definitions d on d.id = i.definition_id
+                          join inbox_events e on e.event_id = i.event_id
+                         where i.id = ?""")
+                .param(id).query(Info.class).single();
+        Duration sinceEvent = Duration.between(info.occurredAt().toInstant(), now);
+        WorkflowMetrics.afterCommit(() -> metrics.ended(info.tenant(), info.definition(), status, sinceEvent));
     }
 
     /** The newest step still to undo, if any. */

@@ -11,7 +11,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
-/** Operator endpoints for the dead-letter topic, behind {@code X-Admin-Token}. */
+/** Operator endpoints for the dead-letter topic (see {@link com.workflow.tenant.TenantAuthFilter}). */
 @RestController
 @RequestMapping("/admin/dead-letters")
 public class DeadLetterController {
@@ -34,14 +34,14 @@ public class DeadLetterController {
     @PostMapping("/{partition}/{offset}/replay")
     @ResponseStatus(HttpStatus.ACCEPTED)
     public DeadLetters.Replayed replay(@PathVariable int partition, @PathVariable long offset,
-            @RequestParam(defaultValue = "false") boolean force) {
-        return deadLetters.replay(partition, offset, force);
+            @RequestParam(defaultValue = "false") boolean force, jakarta.servlet.http.HttpServletRequest request) {
+        return deadLetters.replay(partition, offset, force, com.workflow.tenant.TenantAuthFilter.operator(request));
     }
 
     /** Replays every parked record that was never replayed. */
     @PostMapping("/replay")
     @ResponseStatus(HttpStatus.ACCEPTED)
-    public Map<String, List<DeadLetters.Replayed>> replayAll() {
-        return Map.of("replayed", deadLetters.replayAll());
+    public Map<String, List<DeadLetters.Replayed>> replayAll(jakarta.servlet.http.HttpServletRequest request) {
+        return Map.of("replayed", deadLetters.replayAll(com.workflow.tenant.TenantAuthFilter.operator(request)));
     }
 }

@@ -36,14 +36,23 @@ spring:
       # The dead-letter publisher.
       acks: all
     listener:
-      # Commit each record's offset only after it was processed and its DB transaction committed.
-      ack-mode: record
+      # Offsets are committed after each poll's records were processed, each in its own DB
+      # transaction: never before. A crash in between redelivers a few records, which the inbox
+      # ignores, so committing per record (a broker round trip each) would buy nothing. The load
+      # test measured it: per-record commits added ~50 ms to every event.
+      ack-mode: batch
 
 management:
+  # Health and metrics on their own port, which is never exposed publicly.
+  server:
+    port: ${MANAGEMENT_PORT:8091}
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
+  metrics:
+    tags:
+      application: workflow
 
 workflow:
   engine:
@@ -54,6 +63,10 @@ workflow:
     max-attempts: 6
     initial-backoff: 1s # then 2, 4, 8, 16 s
     max-backoff: 5m
+    # Claim as soon as work arrives instead of only every poll-interval. Off by default: in the
+    # load test it cut the median claim delay (440 -> 56 ms) but tripled claim queries and, on a
+    # disk-bound database, worsened the p95 (see README).
+    wake-up: false
   ledger:
     base-url: ${LEDGER_URL:http://localhost:8080}
     username: ${LEDGER_USERNAME:operator}
@@ -65,3 +78,8 @@ workflow:
   consumer-concurrency: 3
   # Development value only: creating tenants needs this in X-Admin-Token.
   admin-token: ${WORKFLOW_ADMIN_TOKEN:dev-only-admin-token-change-me}
+  # Operators can also sign in with the ledger's token (OPERATOR role): its signing secret and issuer.
+  # Left empty, /admin takes only X-Admin-Token.
+  operator-jwt:
+    secret: ${JWT_SECRET:}
+    issuer: ${JWT_ISSUER:ledger}

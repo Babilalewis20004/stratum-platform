@@ -24,6 +24,8 @@ import tools.jackson.databind.json.JsonMapper;
  * stub ledger, a clock tests can move, and no background polling).
  */
 @Import(TestcontainersConfiguration.class)
+// Boot turns metrics exporters off in tests; the Prometheus endpoint is part of what is tested.
+@org.springframework.boot.micrometer.metrics.test.autoconfigure.AutoConfigureMetrics
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 public abstract class IntegrationTest {
 

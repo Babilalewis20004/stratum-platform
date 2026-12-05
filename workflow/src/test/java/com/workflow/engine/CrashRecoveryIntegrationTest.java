@@ -70,6 +70,8 @@ class CrashRecoveryIntegrationTest extends IntegrationTest {
     JsonMapper mapper;
     @Autowired
     Clock appClock;
+    @Autowired
+    com.workflow.metrics.WorkflowMetrics metrics;
 
     String tenant;
     String marker = "m-" + UUID.randomUUID();
@@ -119,7 +121,7 @@ class CrashRecoveryIntegrationTest extends IntegrationTest {
     void diesInsideTheCheckpointTransactionSoNoneOfItIsWritten() {
         UUID id = start("{\"id\": \"last\", \"type\": \"end\"}");
         AtomicBoolean armed = new AtomicBoolean();
-        InstanceRuntime dyingMidCommit = new InstanceRuntime(appJdbcClient, tx, definitions, mapper, appClock) {
+        InstanceRuntime dyingMidCommit = new InstanceRuntime(appJdbcClient, tx, definitions, mapper, appClock, metrics) {
             @Override
             public Checkpointed checkpoint(Claimed claimed, Checkpoint change) {
                 return super.checkpoint(claimed, jdbc -> {

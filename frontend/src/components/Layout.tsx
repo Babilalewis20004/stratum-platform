@@ -3,7 +3,7 @@ import { useAuth } from "../auth/useAuth";
 import { humanize } from "./ui";
 
 export function Layout() {
-  const { session, logout } = useAuth();
+  const { session, logout, hasRole } = useAuth();
   const location = useLocation();
 
   if (!session) {
@@ -22,6 +22,10 @@ export function Layout() {
           <NavLink to="/transfers">Transfer simulator</NavLink>
           <NavLink to="/reconciliation">Reconciliation</NavLink>
           <NavLink to="/rate-limits">Rate limits</NavLink>
+          <div className="nav-section">Workflows</div>
+          <NavLink to="/workflows">Instances</NavLink>
+          <NavLink to="/approvals">Approvals</NavLink>
+          {hasRole("OPERATOR") && <NavLink to="/workflow-admin">Workflow admin</NavLink>}
         </nav>
         <div className="sidebar-footer">
           <div>

@@ -48,7 +48,7 @@ public class DeadLetters {
 
     public record DeadLetter(int partition, long offset, String key, OffsetDateTime parkedAt, String originalTopic,
                              Integer originalPartition, Long originalOffset, String exception, String reason,
-                             UUID eventId, String eventType, int replays) {}
+                             UUID eventId, String eventType, int replays, String lastReplayedBy) {}
 
     public record Replayed(int partition, long offset, UUID eventId, String toTopic, int toPartition, long toOffset) {}
 
@@ -60,9 +60,11 @@ public class DeadLetters {
     private final WorkflowProperties props;
     private final JsonMapper json;
     private final Clock clock;
+    private final com.workflow.metrics.WorkflowMetrics metrics;
 
     public DeadLetters(ConsumerFactory<Object, Object> consumers, KafkaTemplate<Object, Object> kafka, JdbcClient jdbc,
-            WorkflowProperties props, JsonMapper json, Clock clock) {
+            WorkflowProperties props, JsonMapper json, Clock clock, com.workflow.metrics.WorkflowMetrics metrics) {
+        this.metrics = metrics;
         this.consumers = consumers;
         this.kafka = kafka;
         this.jdbc = jdbc;
@@ -74,35 +76,36 @@ public class DeadLetters {
     /** The newest {@code limit} parked records, newest first. */
     public List<DeadLetter> list(int limit) {
         List<ConsumerRecord<Object, Object>> all = readAll();
-        Map<String, Integer> replays = replayCounts();
+        Map<String, ReplayLog> replays = replayCounts();
         return all.stream()
                 .sorted(Comparator.comparing((ConsumerRecord<Object, Object> r) -> r.timestamp()).reversed())
                 .limit(limit)
-                .map(r -> describe(r, replays.getOrDefault(r.partition() + "@" + r.offset(), 0)))
+                .map(r -> describe(r, replays.getOrDefault(r.partition() + "@" + r.offset(), ReplayLog.NONE)))
                 .toList();
     }
 
-    public Replayed replay(int partition, long offset, boolean force) {
+    /** {@code by}: the operator, recorded with the replay. */
+    public Replayed replay(int partition, long offset, boolean force, String by) {
         if (!force && replayCounts().containsKey(partition + "@" + offset)) {
             throw new StateConflictException("Dead letter " + partition + "@" + offset
                     + " was already replayed. Replay it again with force=true (the inbox ignores events it has processed).");
         }
-        return republish(read(partition, offset));
+        return republish(read(partition, offset), by);
     }
 
     /** Every parked record that has never been replayed, oldest first. */
-    public List<Replayed> replayAll() {
-        Map<String, Integer> replays = replayCounts();
+    public List<Replayed> replayAll(String by) {
+        Map<String, ReplayLog> replays = replayCounts();
         List<Replayed> out = new ArrayList<>();
         for (ConsumerRecord<Object, Object> r : readAll()) {
             if (!replays.containsKey(r.partition() + "@" + r.offset())) {
-                out.add(republish(r));
+                out.add(republish(r, by));
             }
         }
         return out;
     }
 
-    private Replayed republish(ConsumerRecord<Object, Object> r) {
+    private Replayed republish(ConsumerRecord<Object, Object> r, String by) {
         String topic = header(r, KafkaHeaders.DLT_ORIGINAL_TOPIC);
         if (topic == null) {
             topic = props.ledgerTopic();
@@ -122,10 +125,11 @@ public class DeadLetters {
         }
         UUID eventId = eventId(r);
         jdbc.sql("""
-                        insert into dead_letter_replays (dlt_partition, dlt_offset, event_id, to_topic, to_partition, to_offset, replayed_at)
-                        values (?, ?, ?, ?, ?, ?, ?)""")
-                .params(r.partition(), r.offset(), eventId, topic, sent.partition(), sent.offset(), ts(clock.instant()))
+                        insert into dead_letter_replays (dlt_partition, dlt_offset, event_id, to_topic, to_partition, to_offset, replayed_at, replayed_by)
+                        values (?, ?, ?, ?, ?, ?, ?, ?)""")
+                .params(r.partition(), r.offset(), eventId, topic, sent.partition(), sent.offset(), ts(clock.instant()), by)
                 .update();
+        metrics.deadLetter("replayed");
         return new Replayed(r.partition(), r.offset(), eventId, topic, sent.partition(), sent.offset());
     }
 
@@ -177,7 +181,7 @@ public class DeadLetters {
         }
     }
 
-    private DeadLetter describe(ConsumerRecord<Object, Object> r, int replays) {
+    private DeadLetter describe(ConsumerRecord<Object, Object> r, ReplayLog replays) {
         String value = r.value() == null ? null : r.value().toString();
         String eventType = null;
         try {
@@ -190,7 +194,7 @@ public class DeadLetters {
                 OffsetDateTime.ofInstant(Instant.ofEpochMilli(r.timestamp()), ZoneOffset.UTC),
                 header(r, KafkaHeaders.DLT_ORIGINAL_TOPIC), intHeader(r, KafkaHeaders.DLT_ORIGINAL_PARTITION),
                 longHeader(r, KafkaHeaders.DLT_ORIGINAL_OFFSET), header(r, KafkaHeaders.DLT_EXCEPTION_FQCN),
-                header(r, KafkaHeaders.DLT_EXCEPTION_MESSAGE), eventId(r), eventType, replays);
+                header(r, KafkaHeaders.DLT_EXCEPTION_MESSAGE), eventId(r), eventType, replays.count(), replays.lastBy());
     }
 
     private UUID eventId(ConsumerRecord<Object, Object> r) {
@@ -202,10 +206,18 @@ public class DeadLetters {
         }
     }
 
-    private Map<String, Integer> replayCounts() {
-        Map<String, Integer> out = new HashMap<>();
-        jdbc.sql("select dlt_partition, dlt_offset, count(*) as n from dead_letter_replays group by dlt_partition, dlt_offset")
-                .query((rs, i) -> out.put(rs.getInt(1) + "@" + rs.getLong(2), rs.getInt(3))).list();
+    private record ReplayLog(int count, String lastBy) {
+        static final ReplayLog NONE = new ReplayLog(0, null);
+    }
+
+    private Map<String, ReplayLog> replayCounts() {
+        Map<String, ReplayLog> out = new HashMap<>();
+        jdbc.sql("""
+                        select dlt_partition, dlt_offset, count(*) as n,
+                               (array_agg(replayed_by order by id desc))[1] as last_by
+                          from dead_letter_replays group by dlt_partition, dlt_offset""")
+                .query((rs, i) -> out.put(rs.getInt(1) + "@" + rs.getLong(2), new ReplayLog(rs.getInt(3), rs.getString(4))))
+                .list();
         return out;
     }
 

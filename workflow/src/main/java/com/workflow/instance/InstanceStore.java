@@ -53,9 +53,13 @@ public class InstanceStore {
     }
 
     /** Newest first, keyset-paged on (created_at, id), so pages stay stable as new instances arrive. */
-    public Page list(UUID tenantId, String status, int limit, String cursor) {
+    public Page list(UUID tenantId, String status, UUID aggregateId, int limit, String cursor) {
         StringBuilder sql = new StringBuilder(SELECT).append(" where i.tenant_id = ?");
         List<Object> params = new ArrayList<>(List.of(tenantId));
+        if (aggregateId != null) {
+            sql.append(" and e.aggregate_id = ?");
+            params.add(aggregateId);
+        }
         if (status != null) {
             sql.append(" and (").append(STATUS).append(") = ?");
             params.add(status);

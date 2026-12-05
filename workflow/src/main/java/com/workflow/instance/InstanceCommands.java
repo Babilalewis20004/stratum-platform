@@ -29,10 +29,14 @@ public class InstanceCommands {
 
     private final JdbcClient jdbc;
     private final Clock clock;
+    private final InstanceRuntime runtime;
+    private final com.workflow.engine.WorkSignal signal;
 
-    public InstanceCommands(JdbcClient jdbc, Clock clock) {
+    public InstanceCommands(JdbcClient jdbc, Clock clock, InstanceRuntime runtime, com.workflow.engine.WorkSignal signal) {
+        this.signal = signal;
         this.jdbc = jdbc;
         this.clock = clock;
+        this.runtime = runtime;
     }
 
     @Transactional
@@ -55,8 +59,11 @@ public class InstanceCommands {
         history(jdbc, instanceId, step, "APPROVAL_DECIDED",
                 status.toLowerCase() + " by " + decidedBy + (comment == null ? "" : ": " + comment), now);
         // Wake it if it is waiting; if the engine is mid-step, its checkpoint sees the decision.
-        jdbc.sql("update workflow_instances set status = 'PENDING', due_at = ?, updated_at = ? where id = ? and status = 'WAITING'")
+        int woken = jdbc.sql("update workflow_instances set status = 'PENDING', due_at = ?, updated_at = ? where id = ? and status = 'WAITING'")
                 .params(ts(now), ts(now), instanceId).update();
+        if (woken == 1) {
+            signal.signalAfterCommit();
+        }
     }
 
     /**
@@ -91,7 +98,8 @@ public class InstanceCommands {
                     reason + "; takes effect when the running step finishes", now);
             return false;
         }
-        InstanceRuntime.stop(jdbc, instanceId, "CANCELLED", reason, null, now);
+        runtime.stop(jdbc, instanceId, "CANCELLED", reason, null, now);
+        signal.signalAfterCommit(); // if it has steps to undo, it is due now
         return true;
     }
 
