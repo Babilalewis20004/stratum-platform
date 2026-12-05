@@ -1,0 +1,45 @@
+server:
+  port: ${PORT:8090}
+
+spring:
+  application:
+    name: workflow
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5433/workflow}
+    username: ${DB_USER:workflow}
+    password: ${DB_PASSWORD:workflow}
+  mvc:
+    problemdetails:
+      enabled: true
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    consumer:
+      group-id: workflow-engine
+      # A new consumer group starts from the beginning of the topic: no event the ledger has
+      # published is ever skipped, and the inbox makes re-reading harmless.
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      properties:
+        # Only read what the producer committed (no effect today, ready for transactional producers).
+        isolation.level: read_committed
+    producer:
+      # The dead-letter publisher.
+      acks: all
+    listener:
+      # Commit each record's offset only after it was processed and its DB transaction committed.
+      ack-mode: record
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+workflow:
+  ledger-topic: ${LEDGER_TOPIC:ledger.events}
+  dead-letter-topic: ${LEDGER_TOPIC:ledger.events}.dlt
+  consumer-concurrency: 3
+  # Development value only: creating tenants needs this in X-Admin-Token.
+  admin-token: ${WORKFLOW_ADMIN_TOKEN:dev-only-admin-token-change-me}

@@ -8,7 +8,7 @@ An immutable, double-entry ledger with ledger rules enforced in **both** the app
 ## Quick start
 
 ```bash
-docker compose up -d --build          # Postgres, Redis, ledger API, gateway, portal
+docker compose up -d --build          # Postgres, Redis, Kafka, ledger API, gateway, workflow engine, portal
 ```
 
 Open **http://localhost:3000** and sign in as `operator`, `reconciler` or `auditor` (password = username, dev only).
@@ -16,17 +16,18 @@ Swagger UI: http://localhost:8000/swagger-ui.html · Spec: [`backend/openapi.jso
 
 ```
 browser ─► :3000 nginx (portal) ─┐
-curl    ─► :8000 gateway ◄───────┘──► :8080 ledger API ──► Postgres
-                │
-                └──► Redis (rate-limit buckets)
+curl    ─► :8000 gateway ◄───────┘──► :8080 ledger API ──► Postgres (ledger)
+                │                          │ outbox relay
+                └──► Redis (rate limits)   ▼
+                                       Kafka ledger.events ──► :8090 workflow engine ──► Postgres (workflow)
 ```
 
 The ledger stays reachable directly on :8080 for debugging. Everything else, including the portal, goes through the gateway.
 
-Portal development with hot reload (with the API running on :8080):
+Portal development with hot reload (with the gateway running on :8000):
 
 ```bash
-cd frontend && npm install && npm run dev   # http://localhost:5173, proxies /api to :8080
+cd frontend && npm install && npm run dev   # http://localhost:5173, proxies /api to the gateway on :8000
 ```
 
 ## Audit portal
@@ -125,7 +126,19 @@ Settlements are what the bank says happened. They are matched against journal tr
 
 ## Events (transactional outbox)
 
-State changes append an event to `outbox_events` **in the same database transaction**: `journal.transaction.posted`, `journal.transaction.reversed`, `settlement.matched`, `settlement.discrepancy_flagged` and `settlement.written_off`. A relay polls with `FOR UPDATE SKIP LOCKED` and hands events to an `OutboxPublisher`, a logger for now. A message broker replaces it in the workflow-engine project. Delivery is at-least-once; consumers de-duplicate on `event_id`.
+State changes append an event to `outbox_events` **in the same database transaction**: `journal.transaction.posted`, `journal.transaction.reversed`, `settlement.matched`, `settlement.discrepancy_flagged` and `settlement.written_off`. A relay polls with `FOR UPDATE SKIP LOCKED` and hands events to an `OutboxPublisher`, chosen with `ledger.outbox.publisher`:
+
+- `log` (the default, so tests and local runs need no broker) logs each event.
+- `kafka` (in Docker Compose) publishes to the `ledger.events` topic and **waits for the broker's acknowledgement** (`acks=all`, idempotent producer) before marking the row published. If Kafka is down the row stays unpublished and the batch stops, so events are retried in order.
+
+The record key is the aggregate ID, so every event about one transaction or settlement lands on one partition, in order. The value is a self-describing envelope, and `event-id` and `event-type` are repeated as headers:
+
+```json
+{"eventId": "…", "eventType": "journal.transaction.posted", "aggregateType": "JournalTransaction",
+ "aggregateId": "…", "occurredAt": "2026-12-05T16:00:00Z", "payload": { "…the transaction, with its entries…" }}
+```
+
+Delivery is at-least-once (a crash after the broker's ack but before the row is marked means a resend); consumers de-duplicate on `eventId`.
 
 ## API gateway and distributed rate limiter (`gateway/`)
 
@@ -306,11 +319,106 @@ docker run --rm -i -e BASE_URL=http://host.docker.internal:8000 grafana/k6 run -
   - Each request gets exactly one access-log line, with the original path even after a fallback, and nothing from the query string or the token.
 - **Metrics,** scraped from the management port after real traffic: allowed and limited counts per policy, the Redis check histogram, per-route timers including `429`s, the breaker state, fallbacks by reason, and no `/actuator/prometheus` on the public port.
 
+## Workflow engine (`workflow/`)
+
+A multi-tenant service that runs workflows in response to ledger events. Tenants upload workflow definitions as JSON; each ledger event from Kafka starts an instance of every definition it matches.
+
+```bash
+# create a tenant (operator only; the API key is shown once)
+curl -s -X POST localhost:8090/admin/tenants -H 'X-Admin-Token: dev-only-admin-token-change-me' \
+     -H 'Content-Type: application/json' -d '{"name": "acme"}'
+# → {"id": "…", "name": "acme", "apiKey": "wf_…"}
+
+# upload a definition: review every transfer of 1,000.00 or more
+curl -s -X POST localhost:8090/api/v1/definitions -H "Authorization: Bearer $KEY" \
+     -H 'Content-Type: application/json' -d @large-transfer-review.json
+curl -s localhost:8090/api/v1/instances -H "Authorization: Bearer $KEY"
+```
+
+### Definitions
+
+```json
+{
+  "name": "large-transfer-review",
+  "trigger": {
+    "event": "journal.transaction.posted",
+    "when": [ { "path": "/entries/0/amountMinorUnits", "op": "gte", "value": 100000 } ]
+  },
+  "steps": [
+    { "id": "review",  "type": "approval", "timeout": "P1D",
+      "on": { "approved": "done", "rejected": "reverse", "timeout": "reverse" } },
+    { "id": "reverse", "type": "ledger.reverse", "next": "done" },
+    { "id": "done",    "type": "end" }
+  ]
+}
+```
+
+- **Step types:**
+  - `approval`: a person decides, with an optional `timeout`.
+  - `wait`: pauses for a `duration`.
+  - `branch`: picks the first case whose conditions hold, else `otherwise`.
+  - `ledger.reverse`: reverses the transaction that started the workflow.
+  - `end`: finishes the workflow.
+- **Conditions** test the event's payload by JSON Pointer with `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in` and `exists`. They are not an expression language: tenants can compare values but never run code. Numbers compare by value; a missing field fails every test except `exists: false`.
+- **Validation** reports every problem at once, each with its path (`steps[0].on.rejected: is required`):
+  - Unknown fields are errors, so a typo like `tiemout` is reported rather than ignored.
+  - Every reference must resolve, and every step must be reachable from the first.
+  - **Cycles are rejected**, so every run finishes.
+  - Durations are ISO-8601, at most 90 days.
+- **Versions:** uploading an existing name adds version *n*+1. Stored versions are immutable (a database trigger). The newest version handles new events, while instances keep the version they started on. If the newest version listens for a different event, older versions stop firing.
+
+### Exactly-once effects from at-least-once delivery
+
+Kafka redelivers records after a crash or a consumer-group rebalance. For each event, in **one database transaction**, the engine:
+
+1. Inserts it into `inbox_events`, keyed by the ledger's `eventId`. If it's already there, this is a redelivery and nothing else happens.
+2. Starts an instance of each matching definition. `UNIQUE (definition_id, event_id)` is a second line of defence.
+
+The offset is committed only after that transaction commits (`ack-mode: record`). A crash in between means a redelivery that the inbox absorbs. The inbox and the instances can never disagree.
+
+### When an event can't be processed
+
+| Failure | Handling |
+|---|---|
+| Malformed record (not a ledger envelope) | Straight to `ledger.events.dlt`, with the original topic, partition, offset and the exception in headers. Later events keep flowing |
+| Database unavailable | Retried with exponential backoff (up to 30 s apart) for as long as it takes. The partition waits, so order is kept and nothing is lost |
+| Anything else (a bug) | Three tries, then the dead-letter topic, so one bad event can't stall the engine |
+
+### Tenants
+
+- Each tenant has an API key (`wf_` plus 256 random bits). Only its SHA-256 is stored, and the key is shown once.
+- Every query is scoped to the caller's tenant: another tenant's definition or instance is a `404`.
+- `/admin/**` (creating tenants) needs the operator's `X-Admin-Token`.
+- Row-level security in Postgres, as a second barrier, comes in Week 3.
+
+### Tests (25, real Postgres and Kafka via Testcontainers)
+
+- **Conditions and validation:**
+  - Every operator, missing and null fields.
+  - Every-problem-at-once reporting with paths.
+  - Cycles, unreachable steps, bounds, and `ledger.reverse` needing a transaction trigger.
+- **API:**
+  - Versioning, and tenant isolation (separate names, `404` across tenants).
+  - Strict parsing (a misspelled field).
+  - Stored versions can't be updated or deleted.
+  - API keys, the admin token, and keys stored only as hashes.
+- **Events from Kafka:**
+  - A matching event starts instances only for tenants whose conditions hold.
+  - The **same event delivered three times has one effect**.
+  - Malformed records go to the dead-letter topic and later events still flow.
+  - Instances keep their version; only the newest version fires.
+  - Keyset paging.
+- **Ledger side** (`KafkaOutboxIntegrationTest`, real Kafka):
+  - The envelope, key and headers.
+  - Events about one aggregate share a partition, in order.
+  - With the broker down, the row stays unpublished and the batch stops.
+
 ## Tests
 
 ```bash
 cd backend && ./gradlew build     # needs Docker running (Testcontainers)
 cd gateway && ./gradlew build     # Redis via Testcontainers
+cd workflow && ./gradlew build    # Postgres and Kafka via Testcontainers
 cd frontend && npm test           # money, API error, session and rate-limit header unit tests
 ```
 
@@ -346,6 +454,13 @@ cd frontend && npm test           # money, API error, session and rate-limit hea
 - [x] **Week 2:** `Idempotency-Key` handling, concurrency tests (50 threads, A↔B deadlock test), reversals
 - [x] **Week 3:** CSV / webhook settlement import, matching engine, discrepancy API, roles + JWT, keyset pagination, outbox events
 - [x] **Week 4:** React + TypeScript audit portal with a generated client, nginx container, CI for both halves
+
+### Workflow engine
+
+- [x] **Week 1:** Kafka (KRaft) in Compose; the ledger's outbox relay publishes to `ledger.events` (ack before marking published, keyed by aggregate); a workflow service with its own Postgres; tenants with API keys; versioned, strictly validated JSON definitions; exactly-once instance creation from at-least-once delivery (inbox plus unique constraint); a dead-letter topic
+- [ ] **Week 2:** the execution engine: durable steps claimed with `SKIP LOCKED`, approvals, timers, branches, retries with backoff, calling the ledger (reversal with an idempotency key)
+- [ ] **Week 3:** Postgres row-level security per tenant, per-tenant quotas and fair scheduling, compensation (sagas), dead-letter replay, crash-recovery tests
+- [ ] **Week 4:** portal pages (instance timeline, approval inbox), metrics, load test
 
 ### Gateway
 
