@@ -43,17 +43,24 @@ public class LabellerStore {
     }
 
     public Labeller get(UUID id) {
-        return jdbc.sql("select id, name, created_at from labellers where id = ?").param(id)
+        return jdbc.sql("select id, name, created_at, ledger_account_id from labellers where id = ?").param(id)
                 .query(Labeller.class).optional()
                 .orElseThrow(() -> new java.util.NoSuchElementException("No labeller " + id + "."));
     }
 
     public List<Labeller> list() {
-        return jdbc.sql("select id, name, created_at from labellers order by name").query(Labeller.class).list();
+        return jdbc.sql("select id, name, created_at, ledger_account_id from labellers order by name").query(Labeller.class).list();
+    }
+
+    /** Where their pay goes. Changing it affects payouts created afterwards; each payout keeps the account it was created with. */
+    public Labeller setLedgerAccount(UUID id, UUID accountId) {
+        get(id);
+        jdbc.sql("update labellers set ledger_account_id = ? where id = ?").params(accountId, id).update();
+        return get(id);
     }
 
     public Optional<Labeller> findByApiKey(String key) {
-        return jdbc.sql("select id, name, created_at from labellers where api_key_hash = ?")
+        return jdbc.sql("select id, name, created_at, ledger_account_id from labellers where api_key_hash = ?")
                 .param(ApiKeys.hash(key)).query(Labeller.class).optional();
     }
 }

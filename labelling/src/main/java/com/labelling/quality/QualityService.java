@@ -207,6 +207,33 @@ public class QualityService {
                 known.stream().map(k -> k != null).toList());
     }
 
+    /** One labeller's gold answers: how many, how many exactly right, and the summed partial credit. */
+    public record Gold(long answered, long exact, double score) {
+
+        /** The 95% interval for their accuracy. */
+        public Wilson interval() {
+            return Wilson.of(exact, answered);
+        }
+    }
+
+    /** Every labeller's record on the project's gold questions (labellers with none are absent). */
+    public Map<UUID, Gold> gold(Project project) {
+        Map<UUID, Gold> gold = new HashMap<>();
+        jdbc.sql("""
+                        select a.labeller_id, i.gold::text as gold, a.payload::text as payload
+                          from annotations a join items i on i.id = a.item_id
+                         where i.project_id = ? and i.gold is not null""")
+                .param(project.id())
+                .query(rs -> {
+                    JsonNode expected = json.readTree(rs.getString("gold"));
+                    JsonNode given = json.readTree(rs.getString("payload"));
+                    Gold g = new Gold(1, GoldScore.exact(expected, given) ? 1 : 0, GoldScore.score(project.kind(), expected, given));
+                    gold.merge(rs.getObject("labeller_id", UUID.class), g,
+                            (x, y) -> new Gold(x.answered() + y.answered(), x.exact() + y.exact(), x.score() + y.score()));
+                });
+        return gold;
+    }
+
     public List<LabellerQuality> labellers(UUID projectId) {
         Project project = projects.get(projectId);
         record Who(UUID id, String name, long submitted) {}
@@ -218,20 +245,7 @@ public class QualityService {
                          order by l.name""")
                 .param(projectId).query(Who.class).list();
 
-        record Gold(long answered, long exact, double score) {}
-        Map<UUID, Gold> gold = new HashMap<>();
-        jdbc.sql("""
-                        select a.labeller_id, i.gold::text as gold, a.payload::text as payload
-                          from annotations a join items i on i.id = a.item_id
-                         where i.project_id = ? and i.gold is not null""")
-                .param(projectId)
-                .query(rs -> {
-                    JsonNode expected = json.readTree(rs.getString("gold"));
-                    JsonNode given = json.readTree(rs.getString("payload"));
-                    Gold g = new Gold(1, GoldScore.exact(expected, given) ? 1 : 0, GoldScore.score(project.kind(), expected, given));
-                    gold.merge(rs.getObject("labeller_id", UUID.class), g,
-                            (x, y) -> new Gold(x.answered() + y.answered(), x.exact() + y.exact(), x.score() + y.score()));
-                });
+        Map<UUID, Gold> gold = gold(project);
 
         Map<UUID, long[]> majority = new HashMap<>(); // labeller -> [items with a consensus, matched it]
         forEachItem(project, true, false, item -> {

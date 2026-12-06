@@ -45,6 +45,9 @@ cd frontend && npm install && npm run dev   # http://localhost:5173, proxies /ap
 | **Workflows → Instance** | Where it is, what it waits for, any retry in progress, a link to the ledger transaction that started it, and the timeline (live while it runs). Cancel, with a reason |
 | **Workflows → Approvals** | The tenant's approval inbox: approve or reject with a comment, recorded under the signed-in user's name |
 | **Workflows → Workflow admin** (Operator) | Tenants with live running/due counts and editable quotas; create a tenant and use its one-time key straight away; the dead-letter topic with each record's reason, who replayed it last, and replay / replay again / replay all new |
+| **Labelling → Projects** (Operator) | Labelling projects and their pay terms, a create form (adaptive overlap, pay), and labellers: register one (key shown once, or label as them straight away) and set the ledger account each is paid into |
+| **Labelling → Project** (Operator) | Live counts, JSONL import checked in the browser first, Krippendorff's alpha with its reading, gold accuracy with Wilson intervals, Dawid-Skene, disputes resolved in place, payouts (run, retry, link to the ledger transaction), results download |
+| **Labelling → Label** | The labeller's own screen, with their `lb_` key: classify by button or number key, or select spans in the text; skip; their payouts |
 
 How the portal stays honest:
 
@@ -52,7 +55,7 @@ How the portal stays honest:
 - **CI drift checks:** the backend job fails if `openapi.json` doesn't match the code, and the frontend job fails if `schema.d.ts` doesn't match `openapi.json`.
 - **Money never touches floating point:** amounts stay integer minor units. Formatting and parsing use string and BigInt arithmetic, decimals per currency come from `Intl` (JPY has 0), and input with too many decimals is rejected, not rounded.
 - **Sessions:** the JWT is held in `sessionStorage` (cleared when the tab closes) and dropped on expiry or on any 401. The API's 401 carries a `Bearer` challenge, never `Basic`, so a wrong password shows the portal's own message instead of the browser's native login pop-up.
-- **Same origin:** nginx serves the built portal and proxies `/api`, as does Vite in development (to the gateway on `:8000`), so the API needs no CORS configuration. `/wf/` goes to the workflow engine the same way.
+- **Same origin:** nginx serves the built portal and proxies `/api`, as does Vite in development (to the gateway on `:8000`), so the API needs no CORS configuration. `/wf/` goes to the workflow engine the same way, and `/lb/` to the labelling platform.
 - **One sign-in for both services:** the workflow engine verifies the ledger's own JWTs, so the operator pages send the portal's existing session token. Tenant pages use the tenant's API key instead; nothing is stored beyond the tab.
 
 ## Users, roles and authentication
@@ -619,7 +622,7 @@ At a sustainable rate, a transfer's workflow finishes about 1.3 s after the ledg
 
 ## Data-labelling platform (`labelling/`)
 
-People label text: one label per item (**classification**) or labelled spans in it (**spans**, for named entities, say). Every item is annotated independently by several labellers (the project's **overlap**), because the point of the platform is labels you can trust and measure. Week 1 hands out work so that every item gets exactly its overlap of independent annotations, however many people work at once. Week 2 measures the result: **gold questions** score each labeller, **Krippendorff's alpha** measures how far labellers agree beyond chance, and **majority vote** gives each item its answer. Week 3 goes further: **Dawid-Skene** learns how reliable each labeller is and weighs their votes accordingly. **Adaptive overlap** asks for more annotations only where labellers disagree. Items that never settle become **disputes**, sent to the workflow engine through Kafka.
+People label text: one label per item (**classification**) or labelled spans in it (**spans**, for named entities, say). Every item is annotated independently by several labellers (the project's **overlap**), because the point of the platform is labels you can trust and measure. Week 1 hands out work so that every item gets exactly its overlap of independent annotations, however many people work at once. Week 2 measures the result: **gold questions** score each labeller, **Krippendorff's alpha** measures how far labellers agree beyond chance, and **majority vote** gives each item its answer. Week 3 goes further: **Dawid-Skene** learns how reliable each labeller is and weighs their votes accordingly. **Adaptive overlap** asks for more annotations only where labellers disagree. Items that never settle become **disputes**, sent to the workflow engine through Kafka. Week 4 **pays labellers through the ledger**, exactly once per annotation even when answers are lost, adds metrics and portal pages, and load-tests it all.
 
 The service has its own Postgres (`labelling-db`, host port 5434) and runs on `:8095` (management `:8096`).
 
@@ -757,7 +760,104 @@ The payload carries the project, item, vote counts, agreement and a reason ("the
 - **Operators** (`/admin/**`): the ledger's `OPERATOR` JWT (same secret and issuer as the ledger), or `X-Admin-Token`. Other roles get `403`; forged tokens `401`.
 - **Labellers** (`/api/**`): their own `lb_` key, stored only as a SHA-256 hash. A labeller can't see or submit someone else's task (`404`), and a labeller key doesn't open `/admin`.
 
-### Tests (81, real Postgres and Kafka via Testcontainers; the service connects as `labelling_app`)
+### Paying labellers through the ledger
+
+```bash
+# pay terms are part of the project: a rate per annotation, from a ledger account
+curl -XPOST localhost:8095/admin/projects -H "$H" -H 'Content-Type: application/json' -d '{"name": "sentiment-paid",
+  "kind": "CLASSIFICATION", "labels": ["pos", "neg"], "overlap": 3,
+  "pay": {"perAnnotation": 25, "currency": "GBP", "fundingAccountId": "…", "minGoldAccuracy": 0.7}}'
+curl -XPUT localhost:8095/admin/labellers/$LABELLER/ledger-account -H "$H" -H 'Content-Type: application/json' -d '{"accountId": "…"}'
+
+curl -XPOST localhost:8095/admin/projects/$PROJECT/payouts -H "$H"   # pay all unpaid work: {"payouts": […], "skipped": […]}
+curl localhost:8095/admin/projects/$PROJECT/payouts -H "$H"
+curl -XPOST localhost:8095/admin/payouts/$PAYOUT/retry -H "$H"      # a FAILED payout, after topping up the funding account
+curl localhost:8095/api/v1/payouts -H "Authorization: Bearer $KEY"  # a labeller's own
+```
+
+A **payout run** pays each labeller for their annotations that no payout covers yet: one ledger transfer per labeller, from the project's funding account to theirs, at the project's rate. Gold answers count: they are work too.
+
+**Paid exactly once, even when the network lies.** A run has two steps, and no database transaction is ever held open around an HTTP call:
+
+1. **Create** (one transaction, one run per project at a time): each labeller's unpaid annotations become a `PENDING` payout that lists them.
+2. **Send**: each pending payout is posted to the ledger with **the payout's id as the `Idempotency-Key`**, then marked `PAID` with the ledger's transaction id. If the ledger refuses (an overdrawn funding account, say), it is marked `FAILED` with the ledger's reason.
+
+If the ledger posts the transfer but its answer is lost (a timeout, a crash before `PAID` is saved), the payout stays `PENDING`. It is sent again, on the next run or by a background job every minute, with the same key. The ledger then replays its first transaction instead of posting a second. `Retry` on a failed payout uses the same key too: the ledger rolls back a refused key's claim, so the retry can succeed once the account is funded.
+
+**The database keeps payouts honest** ([`V4__payouts.sql`](labelling/src/main/resources/db/migration/V4__payouts.sql)), whatever the service does:
+
+| Rule | How |
+|---|---|
+| An annotation is in at most one payout | `payout_annotations.annotation_id` is the primary key |
+| A payout lists exactly its count of annotations, all the labeller's, all in the project | deferred constraint triggers on both tables, checked once per payout per transaction at commit |
+| The amount is the count times the rate | `CHECK (amount = annotations * per_annotation)` |
+| `PAID` exactly when there is a ledger transaction | `CHECK ((status = 'PAID') = (ledger_transaction_id IS NOT NULL))` |
+| A paid payout never changes | `BEFORE UPDATE OR DELETE` trigger |
+| Pay terms are all set or all unset | `CHECK` on the project's four columns; the service's role can't change them later |
+
+**Who isn't paid, and why**, is part of every run's answer:
+
+- A labeller with **no ledger account** yet is skipped; their work waits, unpaid, for the next run.
+- With `minGoldAccuracy` set, a labeller is **held** when the top of their 95% Wilson interval on gold questions is below it: they are paid only once the evidence no longer says they're below the bar. "1 of 1 right" isn't evidence either way; "3 of 12 right" (at most 53%) is evidence of a problem. The reason is spelled out: `held: 3 of 12 gold questions right; with 95% confidence at most 53%, below the project's 70%`.
+
+### Metrics (Prometheus on the management port)
+
+```bash
+curl -s localhost:8096/actuator/prometheus | grep ^labelling_
+```
+
+| Metric | What it shows |
+|---|---|
+| `labelling_tasks_next_seconds` (histogram; `project`, `outcome` = task/none) | how long it takes to hand out work, under contention |
+| `labelling_annotations_submitted_total` (`project`, `gold`) | throughput, and the share of gold |
+| `labelling_items_settled_total` (`outcome` = complete/extended/disputed) | how often items need more labellers, or a human |
+| `labelling_leases_expired_total` | work started and abandoned |
+| `labelling_outbox_unpublished`, `labelling_outbox_oldest_age_seconds` | disputes stuck on the way to Kafka (alert on the age) |
+| `labelling_payouts_total` (`outcome` = paid/failed/unavailable/held), `labelling_payouts_amount_total` (`currency`) | money moved, and why it didn't |
+
+Counters are recorded after the transaction commits, so a rolled-back submission counts nothing.
+
+### Portal pages
+
+Three pages in the audit portal, under **Labelling** (nginx sends `/lb/` to the service):
+
+- **Projects** (operators): projects with their pay terms; a form to create one, with adaptive overlap and pay; labellers, each key shown once, and the ledger account each is paid into.
+- **A project** (operators): live counts; JSON Lines import, checked line by line in the browser before sending; Krippendorff's alpha read against Krippendorff's thresholds (reliable from 0.8, tentative from 0.667); each labeller's gold accuracy **with its Wilson interval** and a `pay held` badge; Dawid-Skene's estimates and confusion matrices; disputes, resolved with one click (or by choosing spans); payouts with run and retry, each linked to its ledger transaction; results download.
+- **Label** (labellers, with their own `lb_` key, kept in the browser tab only): pick a project and work. Classification by button or number key. Spans by selecting text: selections are trimmed of surrounding spaces and checked as the server checks them (UTF-16 offsets, no overlaps, no split emoji), so the server rarely has to refuse one. Skip, and see your payouts.
+
+### Load test ([`loadtest/labelling.js`](loadtest/labelling.js), k6)
+
+```bash
+docker compose up -d --build
+docker run --rm -i --network java-project_default -e LABELLING_URL=http://labelling:8095 -e LEDGER_URL=http://app:8080 \
+  grafana/k6 run - <loadtest/labelling.js
+# LABELLERS (default 60), THINK_MS (2000; 0 = as fast as possible), ITEMS (2000), GOLD (50), DURATION (90s)
+```
+
+Each virtual user is a labeller: lease the next task, read it for 1–3 s, answer, repeat. The project has overlap 3, adaptive up to 5 below 70% agreement, and gold every 10 items. Each item's text names its true label. Most labellers are right 90% of the time and every fifth 60%, so items really are extended and disputed. Everyone contends for the same oldest open items.
+
+After the load, the test **checks**, not just measures:
+
+- every finished item has 3–5 annotations from different labellers;
+- once no item is open, the results file accounts for every annotation the stats count;
+- then it runs payouts against the real ledger. Every labeller is paid, the total equals annotations × rate, the ledger's balances agree to the penny, and a second run pays nothing.
+
+Results on a 4-core laptop running the whole stack in Docker Desktop (Windows), k6 inside the Compose network:
+
+| | Latency (p50 / p95 / p99) | Rate |
+|---|---|---|
+| 60 labellers, 1–3 s per item: `next task` | 23–55 ms / 145–294 ms / 0.29–0.51 s | 23–26 tasks/s |
+| the same: `submit` | 17–45 ms / 112–244 ms / 0.18–0.36 s | |
+| As fast as possible (`THINK_MS=0`, 50 labellers) | | **42–44 tasks/s** once the JVM is warm, all 4 cores busy |
+
+Over 16 runs, no request failed, and every correctness and payout check passed every time. The rows above are the four clean runs of the default scenario. **Three runs had stalls of 6–15 s**, and the load test caught where they came from: a `COMMIT` waiting several seconds on a single WAL `fsync` (`IO:WALSync`), with every other commit queued behind it and lease requests queued behind those commits' row locks. It's Docker Desktop's virtual disk. GC pauses stayed under 25 ms. A real database disk doesn't do this; turning off `synchronous_commit` would hide it, at the price of the durability that annotations and payouts rely on.
+
+**What the load test found and fixed.** The first runs managed 23 tasks/s with p95 over 2 s. A sampled `pg_stat_activity` and `EXPLAIN ANALYZE` showed the database spending its CPU on one line. Leasing a task excludes the items the labeller has already done or skipped, and no index covered that (`status IN ('SUBMITTED', 'RELEASED')`). So every request read **the whole `assignments` table, every project's**, two or three times. The cost grew with the platform's entire history, not with the project. [`V5`](labelling/src/main/resources/db/migration/V5__finished_assignments_index.sql) adds a partial index on the labeller's finished work in the project, and the query names the project. That query went from 11 ms to under 2 ms at 11,000 assignments, and stays there as history grows; the database's CPU under saturation dropped from 220% to 150%. Two theories were tested and ruled out on the way, each with a measurement:
+
+- Locking 1 candidate row per request instead of 10: throughput barely changed.
+- A connection pool of 30 instead of 10: unchanged, because the pool was only where the queue formed.
+
+### Tests (90, real Postgres and Kafka via Testcontainers; the service connects as `labelling_app`)
 
 - **Validation** (`AnnotationValidatorTest`): labels, unknown fields, sorting, empty spans, bounds, overlap and touching, surrogate pairs, every problem reported at once, the span limit.
 - **Projects and imports** (`ProjectApiIntegrationTest`): operator and labeller auth, keys stored as hashes, schema validation, idempotent imports, an import with any bad line imports nothing and lists every problem, the app role can't delete or rewrite.
@@ -773,6 +873,16 @@ The payload carries the project, item, vote counts, agreement and a reason ("the
 - **Under the race** (`TaskConcurrencyIntegrationTest`, repeated 3 times): 12 labellers with split opinions and adaptive overlap. Every item ends complete and unanimous, or disputed at exactly 4 annotations with exactly one event, and never has more annotations than it needs.
 - **The outbox** (`OutboxRelayIntegrationTest`, `KafkaOutboxIntegrationTest`): a failed event stops the batch and is sent first next time; a dispute reaches a real broker in the ledger's envelope, keyed by item, marked sent after the acknowledgement.
 - **Quality through the API** (`QualityIntegrationTest`): the published example entered by four labellers; three labellers with planned answers giving known accuracy, Wilson bounds, agreement with the majority, alpha and results; span agreement; operator-only endpoints and a 404 that is problem JSON, not half a stream.
+- **Payouts** (`PayoutIntegrationTest`, against a stub ledger that replays by idempotency key and can be scripted to refuse, or to post and then lose its answer):
+  - each labeller paid once per annotation, and a later run pays only new work;
+  - a labeller without a ledger account waits, then is paid;
+  - a labeller confidently below the gold bar is held, with the reason;
+  - a payout whose answer was lost stays pending and is paid exactly once when sent again;
+  - a refused payout fails with the ledger's reason and succeeds on retry with the same key;
+  - **concurrent runs pay every annotation exactly once**;
+  - pay terms are validated;
+  - the database refuses a second payout for an annotation, someone else's annotation, a mismatched count, a wrong amount and any change to a paid payout; the service's role can't change an amount or take an annotation off a payout.
+- **Metrics** (`MetricsIntegrationTest`): submissions, settlements and lease timings appear in Prometheus format on the management port, and not on the public one.
 
 ## Tests
 
@@ -781,7 +891,7 @@ cd backend && ./gradlew build     # needs Docker running (Testcontainers)
 cd gateway && ./gradlew build     # Redis via Testcontainers
 cd workflow && ./gradlew build    # Postgres and Kafka via Testcontainers
 cd labelling && ./gradlew build   # Postgres via Testcontainers
-cd frontend && npm test           # money, API error, session and rate-limit header unit tests
+cd frontend && npm test           # money, API error, session, rate-limit header, workflow and labelling client, span selection unit tests
 ```
 
 ## Invariants and where they're enforced
@@ -836,4 +946,4 @@ cd frontend && npm test           # money, API error, session and rate-limit hea
 - [x] **Week 1:** a service with its own Postgres; labellers with API keys and operators with the ledger's JWT; projects with a fixed label schema (classification or spans); all-or-nothing JSONL import; leased tasks (`SKIP LOCKED`, recount after the lock, waiting fallback, token fencing, expiry); strictly validated annotations; overlap, one-per-labeller and immutability enforced in the database; Compose and CI
 - [x] **Week 2:** gold questions (validated, fixed, mixed in one in `goldEvery`, indistinguishable, shuffled per labeller), accuracy with Wilson intervals and span partial credit, Krippendorff's alpha (nominal and interval; spans by character) tested against the published worked examples, majority vote with honest ties, JSON Lines results
 - [x] **Week 3:** Dawid-Skene (MAP EM, gold fixed) tested on simulated crowds against the truth, adaptive overlap with bounds the database enforces, disputes and resolutions, an outbox relaying `labelling.item.disputed` to Kafka in the ledger's envelope, and the workflow engine consuming it
-- [ ] **Week 4:** paying labellers through ledger transfers, portal pages, metrics, a load test
+- [x] **Week 4:** paying labellers through ledger transfers (the payout id as the idempotency key, invariants in the database, quality holds from Wilson intervals), Prometheus metrics, portal pages (projects, quality, disputes, payouts, a labelling screen with span selection), a k6 load test that checks correctness and the money, and the missing index it found

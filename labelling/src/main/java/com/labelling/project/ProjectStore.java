@@ -25,7 +25,9 @@ import tools.jackson.databind.json.JsonMapper;
 public class ProjectStore {
 
     public record NewProject(String name, Project.Kind kind, List<String> labels, Integer overlap, Integer maxOverlap,
-                             Double minAgreement, Integer goldEvery, String instructions) {}
+                             Double minAgreement, Integer goldEvery, String instructions, NewPay pay) {}
+
+    public record NewPay(Long perAnnotation, String currency, UUID fundingAccountId, Double minGoldAccuracy) {}
 
     /** Per-line problems in an import; nothing is imported when there are any. */
     public static class InvalidImportException extends RuntimeException {
@@ -55,7 +57,7 @@ public class ProjectStore {
 
     private static final Pattern LABEL = Pattern.compile("[A-Za-z0-9][A-Za-z0-9 _-]{0,49}");
     private static final Pattern NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}");
-    private static final String COLUMNS = "id, name, kind, labels::text as labels, overlap, max_overlap, min_agreement, gold_every, instructions, created_at";
+    private static final String COLUMNS = "id, name, kind, labels::text as labels, overlap, max_overlap, min_agreement, gold_every, instructions, created_at, pay_per_annotation, pay_currency, funding_account_id, min_gold_accuracy";
 
     private final JdbcClient jdbc;
     private final JsonMapper json;
@@ -107,6 +109,21 @@ public class ProjectStore {
         if (goldEvery < 2 || goldEvery > 100) {
             problems.add("goldEvery: between 2 and 100");
         }
+        NewPay pay = p.pay();
+        if (pay != null) {
+            if (pay.perAnnotation() == null || pay.perAnnotation() < 1 || pay.perAnnotation() > 1_000_000) {
+                problems.add("pay.perAnnotation: 1 to 1000000, in minor units");
+            }
+            if (pay.currency() == null || !pay.currency().matches("[A-Z]{3}")) {
+                problems.add("pay.currency: a three-letter code such as GBP");
+            }
+            if (pay.fundingAccountId() == null) {
+                problems.add("pay.fundingAccountId: the ledger account payouts come from");
+            }
+            if (pay.minGoldAccuracy() != null && (pay.minGoldAccuracy().isNaN() || pay.minGoldAccuracy() <= 0 || pay.minGoldAccuracy() > 1)) {
+                problems.add("pay.minGoldAccuracy: more than 0 and at most 1");
+            }
+        }
         if (p.instructions() != null && p.instructions().length() > 10000) {
             problems.add("instructions: at most 10000 characters");
         }
@@ -116,11 +133,13 @@ public class ProjectStore {
         UUID id = UUID.randomUUID();
         try {
             jdbc.sql("""
-                            insert into projects (id, name, kind, labels, overlap, max_overlap, min_agreement, gold_every, instructions, created_at)
-                            values (?, ?, ?, cast(? as jsonb), ?, ?, ?, ?, ?, ?)""")
+                            insert into projects (id, name, kind, labels, overlap, max_overlap, min_agreement, gold_every, instructions, created_at,
+                                                  pay_per_annotation, pay_currency, funding_account_id, min_gold_accuracy)
+                            values (?, ?, ?, cast(? as jsonb), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""")
                     .params(id, p.name(), p.kind().name(), json.writeValueAsString(labels), overlap, maxOverlap,
-                            minAgreement == null ? null : java.math.BigDecimal.valueOf(minAgreement).setScale(3, java.math.RoundingMode.HALF_UP),
-                            goldEvery, p.instructions(), Timestamp.from(clock.instant()))
+                            decimal(minAgreement), goldEvery, p.instructions(), Timestamp.from(clock.instant()),
+                            pay == null ? null : pay.perAnnotation(), pay == null ? null : pay.currency(),
+                            pay == null ? null : pay.fundingAccountId(), pay == null ? null : decimal(pay.minGoldAccuracy()))
                     .update();
         } catch (DuplicateKeyException e) {
             throw new NameTakenException(p.name());
@@ -261,6 +280,13 @@ public class ProjectStore {
                 rs.getInt("overlap"), rs.getInt("max_overlap"),
                 rs.getBigDecimal("min_agreement") == null ? null : rs.getBigDecimal("min_agreement").doubleValue(),
                 rs.getInt("gold_every"), rs.getString("instructions"),
-                rs.getObject("created_at", OffsetDateTime.class));
+                rs.getObject("created_at", OffsetDateTime.class),
+                rs.getObject("pay_per_annotation") == null ? null : new Project.Pay(rs.getLong("pay_per_annotation"),
+                        rs.getString("pay_currency"), rs.getObject("funding_account_id", UUID.class),
+                        rs.getBigDecimal("min_gold_accuracy") == null ? null : rs.getBigDecimal("min_gold_accuracy").doubleValue()));
+    }
+
+    private static java.math.BigDecimal decimal(Double d) {
+        return d == null ? null : java.math.BigDecimal.valueOf(d).setScale(3, java.math.RoundingMode.HALF_UP);
     }
 }

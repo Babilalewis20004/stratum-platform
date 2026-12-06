@@ -26,6 +26,9 @@ export function Layout() {
           <NavLink to="/workflows">Instances</NavLink>
           <NavLink to="/approvals">Approvals</NavLink>
           {hasRole("OPERATOR") && <NavLink to="/workflow-admin">Workflow admin</NavLink>}
+          <div className="nav-section">Labelling</div>
+          {hasRole("OPERATOR") && <NavLink to="/labelling" end>Projects</NavLink>}
+          <NavLink to="/labelling/work">Label</NavLink>
         </nav>
         <div className="sidebar-footer">
           <div>

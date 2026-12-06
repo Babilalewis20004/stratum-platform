@@ -1,6 +1,7 @@
 package com.labelling.task;
 
 import com.labelling.LabellingProperties;
+import com.labelling.metrics.LabellingMetrics;
 import com.labelling.outbox.Outbox;
 import com.labelling.quality.Votes;
 import com.labelling.project.Project;
@@ -59,9 +60,11 @@ public class TaskService {
     private final Clock clock;
     private final TransactionTemplate tx;
     private final Outbox outbox;
+    private final LabellingMetrics metrics;
 
     public TaskService(JdbcClient jdbc, ProjectStore projects, LabellingProperties props, JsonMapper json, Clock clock,
-            PlatformTransactionManager transactions, Outbox outbox) {
+            PlatformTransactionManager transactions, Outbox outbox, LabellingMetrics metrics) {
+        this.metrics = metrics;
         this.outbox = outbox;
         this.tx = new TransactionTemplate(transactions);
         this.jdbc = jdbc;
@@ -84,11 +87,13 @@ public class TaskService {
      */
     public Optional<Task> next(UUID projectId, UUID labellerId) {
         Project project = projects.get(projectId);
+        long started = System.nanoTime();
         Optional<Task> task = tx.execute(s -> attempt(project, labellerId, true));
-        if (task.isPresent() || !anyEligible(project, labellerId)) {
-            return task;
+        if (task.isEmpty() && anyEligible(project, labellerId)) {
+            task = tx.execute(s -> attempt(project, labellerId, false));
         }
-        return tx.execute(s -> attempt(project, labellerId, false));
+        metrics.next(project.name(), task.isPresent(), java.time.Duration.ofNanos(System.nanoTime() - started));
+        return task;
     }
 
     /** Without locks: is there an item this labeller could still get? (May be stale; only decides whether to wait.) */
@@ -98,12 +103,17 @@ public class TaskService {
                 .query(UUID.class).optional().isPresent();
     }
 
-    /** Items with apparently free slots that this labeller hasn't done, skipped or holding. %s: the lock clause. */
+    /**
+     * Items with apparently free slots that this labeller hasn't done, skipped or holding. %s: the
+     * lock clause. The anti-join reads the labeller's finished assignments in this project from
+     * assignments_finished_idx (V5); without the project condition and that index it scanned every
+     * assignment ever made, so each request got slower as the platform's history grew.
+     */
     private static final String CANDIDATES = """
             select i.id from items i
              where i.project_id = ? and i.status = 'OPEN' and i.gold is null and i.id <> all(?)
                and not exists (select 1 from assignments a
-                                where a.item_id = i.id and a.labeller_id = ?
+                                where a.item_id = i.id and a.labeller_id = ? and a.project_id = i.project_id
                                   and a.status in ('SUBMITTED', 'RELEASED'))
                and (select count(*) from assignments a
                      where a.item_id = i.id and a.labeller_id <> ?
@@ -180,7 +190,7 @@ public class TaskService {
                         select i.id from items i
                          where i.project_id = ? and i.gold is not null
                            and not exists (select 1 from assignments a
-                                            where a.item_id = i.id and a.labeller_id = ?
+                                            where a.item_id = i.id and a.labeller_id = ? and a.project_id = i.project_id
                                               and a.status in ('SUBMITTED', 'RELEASED'))
                          order by md5(i.id::text || ?)
                          limit 1""")
@@ -190,10 +200,11 @@ public class TaskService {
 
     /** Under the item's row lock: expire stale leases, count what is left, take a slot if there is one. */
     private Optional<UUID> leaseIfFree(UUID item, Project project, UUID labellerId, Instant now) {
-        jdbc.sql("""
+        int expired = jdbc.sql("""
                         update assignments set status = 'EXPIRED', finished_at = ?
                          where item_id = ? and labeller_id <> ? and status = 'LEASED' and leased_until <= ?""")
                 .params(ts(now), item, labellerId, ts(now)).update();
+        metrics.leasesExpired(project.name(), expired);
         long taken = jdbc.sql("""
                         select count(*) from assignments
                          where item_id = ? and labeller_id <> ? and status in ('LEASED', 'SUBMITTED')""")
@@ -263,6 +274,7 @@ public class TaskService {
                 .params(id, a.itemId(), labellerId, assignmentId, json.writeValueAsString(payload), ts(now)).update();
         jdbc.sql("update assignments set status = 'SUBMITTED', finished_at = ? where id = ?")
                 .params(ts(now), assignmentId).update();
+        metrics.submitted(project.name(), gold);
         if (gold) {
             // Gold questions take an answer from everyone and are never complete.
             jdbc.sql("update items set annotation_count = annotation_count + 1 where id = ?").param(a.itemId()).update();
@@ -301,15 +313,18 @@ public class TaskService {
             boolean agreed = !votes.tie() && votes.agreement() >= project.minAgreement() - 1e-9;
             if (!agreed && required < project.maxOverlap()) {
                 jdbc.sql("update items set required_annotations = required_annotations + 1 where id = ?").param(itemId).update();
+                metrics.settled(project.name(), "extended");
                 return;
             }
             if (!agreed) {
                 jdbc.sql("update items set status = 'DISPUTED', completed_at = ? where id = ?").params(ts(now), itemId).update();
                 outbox.write(EVENT_DISPUTED, "item", itemId, disputeEvent(project, itemId, votes, required));
+                metrics.settled(project.name(), "disputed");
                 return;
             }
         }
         jdbc.sql("update items set status = 'COMPLETE', completed_at = ? where id = ?").params(ts(now), itemId).update();
+        metrics.settled(project.name(), "complete");
     }
 
     private JsonNode disputeEvent(Project project, UUID itemId, Votes votes, int annotations) {

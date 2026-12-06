@@ -225,3 +225,15 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .table-view .table-wrap { margin-top: 10px; max-height: 360px; overflow-y: auto; }
 .explain p { margin: 0 0 10px; color: var(--muted); }
 .explain p:last-child { margin: 0; }
+
+/* Labelling */
+.item-text { margin: 0; padding: 14px 16px; background: var(--surface-2); border-left: 3px solid var(--accent); border-radius: 8px; font-size: 15px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.item-text.spans { cursor: text; user-select: text; }
+.item-text mark { background: var(--accent-soft); color: inherit; border-radius: 4px; padding: 1px 2px; box-shadow: inset 0 -2px 0 var(--accent); cursor: pointer; }
+.item-text mark:hover { background: var(--danger-soft); box-shadow: inset 0 -2px 0 var(--danger); }
+.item-text mark sup { font-size: 10px; font-weight: 600; color: var(--accent); margin-left: 2px; user-select: none; }
+kbd { font-family: var(--mono); font-size: 11px; padding: 0 5px; border-radius: 4px; background: rgb(255 255 255 / 20%); border: 1px solid rgb(255 255 255 / 35%); }
+table.confusion { width: auto; margin-top: 8px; }
+table.confusion th, table.confusion td { padding: 4px 10px; font-size: 12.5px; }
+table.confusion td.diagonal { font-weight: 650; background: var(--accent-soft); }
+.stat-tiles + .stat-tiles { margin-top: -4px; }

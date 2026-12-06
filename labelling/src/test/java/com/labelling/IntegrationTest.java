@@ -11,12 +11,20 @@ import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
-/** Base for integration tests: one Spring context for all of them, real Postgres, a clock tests can move. */
+/** Base for integration tests: one Spring context for all of them, real Postgres, a stub ledger, a clock tests can move. */
 @Import(TestcontainersConfiguration.class)
+// Boot turns metric exporters off in tests; the Prometheus endpoint is part of what is tested.
+@org.springframework.boot.micrometer.metrics.test.autoconfigure.AutoConfigureMetrics
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 public abstract class IntegrationTest {
 
     private static final Map<String, JdbcClient> OWNERS = new ConcurrentHashMap<>();
+    protected static final StubLedger ledger = new StubLedger();
+
+    @org.springframework.test.context.DynamicPropertySource
+    static void ledgerUrl(org.springframework.test.context.DynamicPropertyRegistry registry) {
+        registry.add("labelling.ledger.base-url", ledger::url);
+    }
 
     @Value("${local.server.port}")
     protected int port;

@@ -11,6 +11,7 @@ export default defineConfig({
     proxy: {
       "/api": "http://localhost:8000",
       "/wf": { target: "http://localhost:8090", rewrite: (path) => path.replace(/^\/wf/, "") },
+      "/lb": { target: "http://localhost:8095", rewrite: (path) => path.replace(/^\/lb/, "") },
     },
   },
   test: {

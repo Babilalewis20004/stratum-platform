@@ -9,6 +9,8 @@ spring:
     # The service connects as a role that owns nothing and deletes nothing (created by the migrations).
     username: ${DB_APP_USER:labelling_app}
     password: ${DB_APP_PASSWORD:labelling_app}
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:10}
   flyway:
     # Migrations run as the schema owner, on their own connection.
     user: ${DB_USER:labelling}
@@ -58,3 +60,11 @@ labelling:
     publisher: ${OUTBOX_PUBLISHER:log}
     topic: ${LABELLING_TOPIC:labelling.events}
     poll-interval: 1s
+  # Payouts post transfers to the ledger directly (service to service, not via the public gateway),
+  # as an OPERATOR: the bootstrapped development user here, a dedicated service account in production.
+  ledger:
+    base-url: ${LEDGER_URL:http://localhost:8080}
+    username: ${LEDGER_USERNAME:operator}
+    password: ${LEDGER_PASSWORD:operator}
+  payouts:
+    resend-interval: 1m   # pending payouts left by a crash or an unavailable ledger are sent again

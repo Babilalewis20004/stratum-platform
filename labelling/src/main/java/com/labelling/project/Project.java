@@ -13,9 +13,19 @@ import java.util.UUID;
  * @param minAgreement the share of an item's votes its most popular answer needs; null for no
  *                     adaptive overlap and no disputes
  * @param goldEvery    one task in this many is a gold question, if the project has any
+ * @param pay          what labellers earn here, or null for an unpaid project
  */
 public record Project(UUID id, String name, Kind kind, List<String> labels, int overlap, int maxOverlap,
-                      Double minAgreement, int goldEvery, String instructions, OffsetDateTime createdAt) {
+                      Double minAgreement, int goldEvery, String instructions, OffsetDateTime createdAt, Pay pay) {
+
+    /**
+     * Pay terms, fixed when the project is created, so labellers know the deal in advance.
+     *
+     * @param perAnnotation    in the currency's minor units (pence, cents)
+     * @param fundingAccountId the ledger account payouts are drawn from
+     * @param minGoldAccuracy  labellers whose gold accuracy is confidently below this are not paid; null for no bar
+     */
+    public record Pay(long perAnnotation, String currency, UUID fundingAccountId, Double minGoldAccuracy) {}
 
     public enum Kind {
         /** One label per item. */

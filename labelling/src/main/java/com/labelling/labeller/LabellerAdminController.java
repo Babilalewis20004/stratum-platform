@@ -41,4 +41,12 @@ public class LabellerAdminController {
     public List<Labeller> list() {
         return labellers.list();
     }
+
+    public record LedgerAccount(@jakarta.validation.constraints.NotNull UUID accountId) {}
+
+    /** The ledger account a labeller is paid into. */
+    @org.springframework.web.bind.annotation.PutMapping("/{id}/ledger-account")
+    public Labeller ledgerAccount(@org.springframework.web.bind.annotation.PathVariable UUID id, @Valid @RequestBody LedgerAccount body) {
+        return labellers.setLedgerAccount(id, body.accountId());
+    }
 }

@@ -8,6 +8,9 @@ import { AccountDetailPage } from "./pages/AccountDetailPage";
 import { AccountsPage } from "./pages/AccountsPage";
 import { ApprovalsPage } from "./pages/ApprovalsPage";
 import { InstancePage } from "./pages/InstancePage";
+import { LabellingProjectPage } from "./pages/LabellingProjectPage";
+import { LabellingProjectsPage } from "./pages/LabellingProjectsPage";
+import { LabellingWorkPage } from "./pages/LabellingWorkPage";
 import { LoginPage } from "./pages/LoginPage";
 import { RateLimitPage } from "./pages/RateLimitPage";
 import { ReconciliationPage } from "./pages/ReconciliationPage";
@@ -46,6 +49,9 @@ createRoot(document.getElementById("root")!).render(
             <Route path="/workflows/:id" element={<InstancePage />} />
             <Route path="/approvals" element={<ApprovalsPage />} />
             <Route path="/workflow-admin" element={<WorkflowAdminPage />} />
+            <Route path="/labelling" element={<LabellingProjectsPage />} />
+            <Route path="/labelling/projects/:id" element={<LabellingProjectPage />} />
+            <Route path="/labelling/work" element={<LabellingWorkPage />} />
           </Route>
           <Route path="*" element={<Navigate to="/accounts" replace />} />
         </Routes>

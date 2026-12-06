@@ -182,6 +182,10 @@ services:
       # Disputed items go to Kafka (labelling.events), for the workflow engine to route for review.
       OUTBOX_PUBLISHER: kafka
       KAFKA_BOOTSTRAP: kafka:9092
+      # Payouts are ledger transfers, posted as the ledger's operator (development credentials).
+      LEDGER_URL: http://app:8080
+      LEDGER_USERNAME: operator
+      LEDGER_PASSWORD: operator
     ports:
       - "8095:8095"
       - "8096:8096"   # labelling management: /actuator/health, /actuator/prometheus (never publish in production)
@@ -190,6 +194,8 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      app:
+        condition: service_started   # payouts retry until the ledger answers
 
   web:
     build: ./frontend
@@ -197,7 +203,8 @@ services:
       - "3000:80"
     depends_on:
       - gateway
-      - workflow   # nginx resolves its upstreams when it starts
+      - workflow    # nginx resolves its upstreams when it starts
+      - labelling
 
 volumes:
   pgdata:

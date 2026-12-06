@@ -19,7 +19,7 @@ class AnnotationValidatorTest {
     static final String TEXT = "Ada Lovelace worked in London"; // 29 characters
 
     static Project project(Project.Kind kind, List<String> labels) {
-        return new Project(UUID.randomUUID(), "p", kind, labels, 3, 3, null, 10, null, null);
+        return new Project(UUID.randomUUID(), "p", kind, labels, 3, 3, null, 10, null, null, null);
     }
 
     static JsonNode validate(Project p, String text, String annotation) {
