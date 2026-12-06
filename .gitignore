@@ -13,6 +13,7 @@ backend/.gradle/
 # Secrets / local env
 .env
 .env.*
+!.env.example
 *.pem
 
 # OS
